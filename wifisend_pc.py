@@ -25,7 +25,7 @@ def resource_path(relative_path):
 
 
 class DataStream:
-    """Java DataInputStream / DataOutputStream compatible binary wrapper."""
+    """4-byte length-prefixed standard UTF-8 binary stream wrapper."""
     def __init__(self, sock: socket.socket):
         self.sock = sock
 
@@ -39,12 +39,15 @@ class DataStream:
         return bytes(buf)
 
     def read_utf(self) -> str:
-        length = struct.unpack(">H", self.read_exact(2))[0]
-        return self.read_exact(length).decode("utf-8", errors="replace")
+        length = struct.unpack(">i", self.read_exact(4))[0]
+        if length < 0 or length > 10_000_000:
+            raise ValueError(f"Invalid string length: {length}")
+        raw = self.read_exact(length)
+        return raw.decode("utf-8", errors="replace")
 
     def write_utf(self, text: str):
         data = text.encode("utf-8")
-        self.sock.sendall(struct.pack(">H", len(data)) + data)
+        self.sock.sendall(struct.pack(">i", len(data)) + data)
 
     def read_int(self) -> int:
         return struct.unpack(">i", self.read_exact(4))[0]
@@ -59,6 +62,13 @@ class DataStream:
         self.sock.sendall(struct.pack(">q", val))
 
 
+def sanitize_filename(name: str) -> str:
+    """Removes characters invalid on Windows file systems while keeping Bangla/Unicode intact."""
+    invalid_chars = '<>:"/\\|?*'
+    cleaned = "".join("_" if c in invalid_chars or ord(c) < 32 else c for c in name).strip()
+    return cleaned if cleaned else f"file_{int(time.time())}"
+
+
 class WifiSendPCApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -66,22 +76,17 @@ class WifiSendPCApp:
         self.root.geometry("680x580")
         self.root.minsize(600, 520)
 
-        # Set Window & Taskbar Icon properly
-        ico_file = resource_path("app_icon.ico")
-        png_file = resource_path("app_icon.png")
-        if os.path.exists(ico_file):
+        self.ico_file = resource_path("app_icon.ico")
+        self.png_file = resource_path("app_icon.png")
+        self._icon_img = None
+        if os.path.exists(self.png_file):
             try:
-                self.root.iconbitmap(ico_file)
-            except Exception:
-                pass
-        if os.path.exists(png_file):
-            try:
-                self._icon_img = tk.PhotoImage(file=png_file)
-                self.root.iconphoto(True, self._icon_img)
+                self._icon_img = tk.PhotoImage(file=self.png_file)
             except Exception:
                 pass
 
-        # Config & History Paths
+        self.apply_window_icon(self.root)
+
         self.app_data_dir = os.path.join(os.path.expanduser("~"), ".wifisend_pc")
         os.makedirs(self.app_data_dir, exist_ok=True)
         self.config_path = os.path.join(self.app_data_dir, "config.json")
@@ -94,7 +99,6 @@ class WifiSendPCApp:
         })
         os.makedirs(self.config["receive_folder"], exist_ok=True)
 
-        # State
         self.mode = "NONE"
         self.is_paired = False
         self.is_transferring = False
@@ -105,9 +109,8 @@ class WifiSendPCApp:
         self.tcp_server = None
         self.stop_threads = False
         self.active_items = []
-        self.item_widgets = {}  # id -> {"lbl_status": Label, "pb": Progressbar}
+        self.item_widgets = {}
 
-        # Colors
         self.sky_blue = "#03A9F4"
         self.sky_blue_hover = "#0288D1"
         self.danger_red = "#D32F2F"
@@ -115,6 +118,18 @@ class WifiSendPCApp:
         self.build_ui()
         self.apply_theme()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def apply_window_icon(self, win):
+        if os.path.exists(self.ico_file):
+            try:
+                win.iconbitmap(self.ico_file)
+            except Exception:
+                pass
+        if self._icon_img is not None:
+            try:
+                win.iconphoto(False, self._icon_img)
+            except Exception:
+                pass
 
     def load_json(self, path, default):
         if os.path.exists(path):
@@ -170,7 +185,6 @@ class WifiSendPCApp:
         )
         self.btn_setting.pack(side="left", fill="x", expand=True, padx=(6, 0))
 
-        # Network Error Panel
         self.net_err_frame = tk.Frame(self.main_frame)
         self.lbl_net_err = tk.Label(
             self.net_err_frame,
@@ -186,7 +200,6 @@ class WifiSendPCApp:
         )
         self.btn_help.pack()
 
-        # Receive Panel
         self.receive_frame = tk.Frame(self.main_frame)
         self.lbl_code_hint = tk.Label(
             self.receive_frame, text="Your 6-Digit Pairing Code",
@@ -218,7 +231,6 @@ class WifiSendPCApp:
         )
         self.btn_history.pack(side="left", padx=6)
 
-        # Send Panel
         self.send_frame = tk.Frame(self.main_frame)
         pair_row = tk.Frame(self.send_frame)
         pair_row.pack(pady=4)
@@ -251,7 +263,6 @@ class WifiSendPCApp:
         )
         self.btn_start_transfer.pack(side="left", padx=6)
 
-        # File Progress List Area (Scrollable)
         self.list_container = tk.Frame(self.main_frame)
         self.list_container.pack(fill="both", expand=True, pady=(12, 8))
 
@@ -270,7 +281,6 @@ class WifiSendPCApp:
         self.canvas.pack(side="left", fill="both", expand=True)
         self.scrollbar.pack(side="right", fill="y")
 
-        # Footer
         self.lbl_footer = tk.Label(
             self.main_frame, text="Build by PEERLESS",
             font=("Segoe UI", 10, "bold"), fg="#666666"
@@ -392,7 +402,8 @@ class WifiSendPCApp:
             "1. Connect both your PC and Phone to the same Wi-Fi network (with or without internet).\n\n"
             "OR\n\n"
             "2. Turn on Mobile Hotspot on your phone and connect your PC to that Hotspot via Wi-Fi.\n\n"
-            "Note: Bluetooth, Location, or Internet connection are not required."
+            "Note: Bluetooth, Location, or Internet connection are not required.",
+            parent=self.root
         )
 
     def generate_and_start_receiver(self):
@@ -428,17 +439,18 @@ class WifiSendPCApp:
                         udp.sendto(b"PAIRED_OK", addr)
                         self.is_paired = True
                         self.root.after(0, self.update_controls_ui)
-                        self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success"))
+                        self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success", parent=self.root))
                 except OSError:
                     break
         except Exception:
             if not self.stop_threads:
-                self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed to start receiver port"))
+                self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed to start receiver port", parent=self.root))
 
     def _tcp_accept_loop(self, tcp: socket.socket):
         while not self.stop_threads:
             try:
                 client, _ = tcp.accept()
+                client.settimeout(60.0)
                 threading.Thread(target=self._handle_incoming_batch, args=(client,), daemon=True).start()
             except OSError:
                 break
@@ -463,7 +475,8 @@ class WifiSendPCApp:
                 ans = messagebox.askyesno(
                     "Incoming File Request",
                     f"Sender wants to send {file_count} file(s) ({size_mb:.2f} MB):\n\n"
-                    f"{preview}\n\nDo you want to accept?"
+                    f"{preview}\n\nDo you want to accept?",
+                    parent=self.root
                 )
                 decision_holder[0] = ans
                 decision_event.set()
@@ -487,18 +500,25 @@ class WifiSendPCApp:
             os.makedirs(recv_dir, exist_ok=True)
 
             for _ in range(file_count):
-                file_name = stream.read_utf()
+                raw_file_name = stream.read_utf()
                 file_size = stream.read_long()
+                safe_name = sanitize_filename(raw_file_name)
 
-                item_id = str(time.time_ns())
-                item = {"id": item_id, "name": file_name, "size": file_size, "progress": 0, "status": "Transferring"}
+                item_id = f"{time.time_ns()}_{random.randint(100, 999)}"
+                item = {"id": item_id, "name": raw_file_name, "size": file_size, "progress": 0, "status": "Transferring"}
                 self.active_items.append(item)
-                self.root.after(0, self.rebuild_file_list)
 
-                out_path = os.path.join(recv_dir, file_name)
+                ui_ready = threading.Event()
+                def create_card():
+                    self.rebuild_file_list()
+                    ui_ready.set()
+                self.root.after(0, create_card)
+                ui_ready.wait(timeout=1.0)
+
+                out_path = os.path.join(recv_dir, safe_name)
                 counter = 1
                 while os.path.exists(out_path):
-                    out_path = os.path.join(recv_dir, f"({counter})_{file_name}")
+                    out_path = os.path.join(recv_dir, f"({counter})_{safe_name}")
                     counter += 1
 
                 total_read = 0
@@ -516,12 +536,17 @@ class WifiSendPCApp:
                                 item["progress"] = pct
                                 self.root.after(0, lambda i=item: self.update_single_item_ui(i))
 
+                    stream.write_utf("FILE_OK")
                     item["progress"] = 100
                     item["status"] = "Success"
-                    self.add_history("Received - Success", file_name)
+                    self.add_history("Received - Success", raw_file_name)
                 except Exception:
+                    try:
+                        stream.write_utf("FILE_ERR")
+                    except Exception:
+                        pass
                     item["status"] = "Failed"
-                    self.add_history("Received - Failed", file_name)
+                    self.add_history("Received - Failed", raw_file_name)
                 self.root.after(0, lambda i=item: self.update_single_item_ui(i))
         except Exception:
             pass
@@ -536,7 +561,7 @@ class WifiSendPCApp:
     def connect_to_receiver(self):
         code = self.entry_code.get().strip()
         if len(code) != 6 or not code.isdigit():
-            messagebox.showwarning("WifiSend", "Enter 6-digit code")
+            messagebox.showwarning("WifiSend", "Enter 6-digit code", parent=self.root)
             return
         self.reset_for_mode_switch()
         self.stop_threads = False
@@ -570,22 +595,22 @@ class WifiSendPCApp:
                 self.peer_ip = addr[0]
                 self.is_paired = True
                 self.root.after(0, self.update_controls_ui)
-                self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success"))
+                self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success", parent=self.root))
             else:
-                self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed"))
+                self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed", parent=self.root))
         except Exception:
-            self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed"))
+            self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed", parent=self.root))
         finally:
             sock.close()
 
     def select_files(self):
-        paths = filedialog.askopenfilenames(title="Select Files to Send")
+        paths = filedialog.askopenfilenames(title="Select Files to Send", parent=self.root)
         if not paths:
             return
         self.active_items = [x for x in self.active_items if x["status"] in ("Pending", "Transferring")]
         for p in paths:
             self.active_items.append({
-                "id": str(time.time_ns()),
+                "id": f"{time.time_ns()}_{random.randint(100, 999)}",
                 "path": p,
                 "name": os.path.basename(p),
                 "size": os.path.getsize(p),
@@ -607,7 +632,7 @@ class WifiSendPCApp:
             return
 
         if not self.peer_ip:
-            messagebox.showwarning("WifiSend", "Not paired with any device")
+            messagebox.showwarning("WifiSend", "Not paired with any device", parent=self.root)
             return
 
         self.active_items = pending
@@ -644,7 +669,7 @@ class WifiSendPCApp:
                     x["status"] = "Failed"
                     self.add_history("Sent - Declined", x["name"])
                     self.root.after(0, lambda i=x: self.update_single_item_ui(i))
-                self.root.after(0, lambda: messagebox.showwarning("WifiSend", "Receiver declined transfer"))
+                self.root.after(0, lambda: messagebox.showwarning("WifiSend", "Receiver declined transfer", parent=self.root))
                 return
 
             for item in items:
@@ -672,15 +697,20 @@ class WifiSendPCApp:
                                 break
                             sock.sendall(chunk)
                             sent += len(chunk)
-                            pct = int((sent * 100) / item["size"]) if item["size"] > 0 else 100
+                            pct = int((sent * 99) / item["size"]) if item["size"] > 0 else 99
                             if pct != last_pct:
                                 last_pct = pct
                                 item["progress"] = pct
                                 self.root.after(0, lambda i=item: self.update_single_item_ui(i))
 
-                    item["progress"] = 100
-                    item["status"] = "Success"
-                    self.add_history("Sent - Success", item["name"])
+                    ack = stream.read_utf()
+                    if ack == "FILE_OK":
+                        item["progress"] = 100
+                        item["status"] = "Success"
+                        self.add_history("Sent - Success", item["name"])
+                    else:
+                        item["status"] = "Failed"
+                        self.add_history("Sent - Failed", item["name"])
                 except Exception:
                     item["status"] = "Failed"
                     self.add_history("Sent - Failed", item["name"])
@@ -688,7 +718,7 @@ class WifiSendPCApp:
                     break
                 self.root.after(0, lambda i=item: self.update_single_item_ui(i))
         except Exception:
-            self.root.after(0, lambda: messagebox.showerror("WifiSend", "Transfer Failed"))
+            self.root.after(0, lambda: messagebox.showerror("WifiSend", "Transfer Failed", parent=self.root))
         finally:
             self.is_transferring = False
             self.root.after(0, self.update_controls_ui)
@@ -711,7 +741,6 @@ class WifiSendPCApp:
         else:
             return f"Failed ({pct}%)"
 
-    # Only builds cards when items are added/removed (prevents flickering)
     def rebuild_file_list(self):
         for w in self.scrollable_list.winfo_children():
             w.destroy()
@@ -736,7 +765,6 @@ class WifiSendPCApp:
 
             self.item_widgets[item["id"]] = {"lbl_status": lbl_st, "pb": pb}
 
-    # Updates only progress & text smoothly in-place without recreating widgets
     def update_single_item_ui(self, item):
         widgets = self.item_widgets.get(item["id"])
         if not widgets:
@@ -759,6 +787,7 @@ class WifiSendPCApp:
 
     def open_history(self):
         win = tk.Toplevel(self.root)
+        self.apply_window_icon(win)
         win.title("Transfer History - WifiSend")
         win.geometry("520x460")
         night = self.config.get("night_mode", False)
@@ -831,6 +860,7 @@ class WifiSendPCApp:
 
     def open_settings(self):
         win = tk.Toplevel(self.root)
+        self.apply_window_icon(win)
         win.title("Settings - WifiSend")
         win.geometry("480x320")
         night = self.config.get("night_mode", False)
@@ -863,7 +893,7 @@ class WifiSendPCApp:
         btn_row.pack(anchor="w", pady=10)
 
         def change_folder():
-            folder = filedialog.askdirectory(title="Select Receive Folder")
+            folder = filedialog.askdirectory(title="Select Receive Folder", parent=win)
             if folder:
                 self.config["receive_folder"] = folder
                 self.save_json(self.config_path, self.config)
