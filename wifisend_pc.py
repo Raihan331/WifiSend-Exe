@@ -1,1 +1,867 @@
+import os
+import sys
+import json
+import time
+import socket
+import struct
+import random
+import threading
+import subprocess
+from datetime import datetime
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+UDP_PORT = 45678
+TCP_PORT = 45679
+CHUNK_SIZE = 65536
+
+
+def resource_path(relative_path):
+    try:
+        base_path = sys._MEIPASS
+    except Exception:
+        base_path = os.path.abspath(".")
+    return os.path.join(base_path, relative_path)
+
+
+class DataStream:
+    """Java DataInputStream / DataOutputStream compatible binary wrapper."""
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+
+    def read_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("Socket closed prematurely")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def read_utf(self) -> str:
+        length = struct.unpack(">H", self.read_exact(2))[0]
+        return self.read_exact(length).decode("utf-8", errors="replace")
+
+    def write_utf(self, text: str):
+        data = text.encode("utf-8")
+        self.sock.sendall(struct.pack(">H", len(data)) + data)
+
+    def read_int(self) -> int:
+        return struct.unpack(">i", self.read_exact(4))[0]
+
+    def write_int(self, val: int):
+        self.sock.sendall(struct.pack(">i", val))
+
+    def read_long(self) -> int:
+        return struct.unpack(">q", self.read_exact(8))[0]
+
+    def write_long(self, val: int):
+        self.sock.sendall(struct.pack(">q", val))
+
+
+class WifiSendPCApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("WifiSend")
+        self.root.geometry("680x580")
+        self.root.minsize(600, 520)
+
+        # App Icon
+        icon_file = resource_path("app_icon.png")
+        if os.path.exists(icon_file):
+            try:
+                img = tk.PhotoImage(file=icon_file)
+                self.root.iconphoto(False, img)
+            except Exception:
+                pass
+
+        # Config & History Paths
+        self.app_data_dir = os.path.join(os.path.expanduser("~"), ".wifisend_pc")
+        os.makedirs(self.app_data_dir, exist_ok=True)
+        self.config_path = os.path.join(self.app_data_dir, "config.json")
+        self.history_path = os.path.join(self.app_data_dir, "history.json")
+
+        default_recv = os.path.join(os.path.expanduser("~"), "Downloads", "WifiSend Received")
+        self.config = self.load_json(self.config_path, {
+            "receive_folder": default_recv,
+            "night_mode": False
+        })
+        os.makedirs(self.config["receive_folder"], exist_ok=True)
+
+        # State
+        self.mode = "NONE"
+        self.is_paired = False
+        self.is_transferring = False
+        self.cancel_flag = False
+        self.peer_ip = None
+        self.current_code = ""
+        self.udp_sock = None
+        self.tcp_server = None
+        self.stop_threads = False
+        self.selected_files = []  # list of dicts: {path, name, size, progress, status}
+        self.active_items = []    # displayed items in main list
+
+        # Colors
+        self.sky_blue = "#03A9F4"
+        self.sky_blue_hover = "#0288D1"
+        self.danger_red = "#D32F2F"
+
+        self.build_ui()
+        self.apply_theme()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def load_json(self, path, default):
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return default
+
+    def save_json(self, path, data):
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def build_ui(self):
+        # Main Container
+        self.main_frame = tk.Frame(self.root, padx=20, pady=15)
+        self.main_frame.pack(fill="both", expand=True)
+
+        # Header
+        self.lbl_title = tk.Label(
+            self.main_frame, text="WifiSend",
+            font=("Segoe UI", 22, "bold"), fg=self.sky_blue
+        )
+        self.lbl_title.pack(pady=(0, 12))
+
+        # Top 3 Navigation Buttons
+        nav_frame = tk.Frame(self.main_frame)
+        nav_frame.pack(fill="x", pady=(0, 12))
+        self.nav_frame = nav_frame
+
+        self.btn_send = tk.Button(
+            nav_frame, text="Send", font=("Segoe UI", 11, "bold"),
+            bg=self.sky_blue, fg="white", activebackground=self.sky_blue_hover,
+            activeforeground="white", relief="flat", height=2, cursor="hand2",
+            command=self.switch_to_send
+        )
+        self.btn_send.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        self.btn_receive = tk.Button(
+            nav_frame, text="Receive", font=("Segoe UI", 11, "bold"),
+            bg=self.sky_blue, fg="white", activebackground=self.sky_blue_hover,
+            activeforeground="white", relief="flat", height=2, cursor="hand2",
+            command=self.switch_to_receive
+        )
+        self.btn_receive.pack(side="left", fill="x", expand=True, padx=3)
+
+        self.btn_setting = tk.Button(
+            nav_frame, text="Setting", font=("Segoe UI", 11, "bold"),
+            bg=self.sky_blue, fg="white", activebackground=self.sky_blue_hover,
+            activeforeground="white", relief="flat", height=2, cursor="hand2",
+            command=self.open_settings
+        )
+        self.btn_setting.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        # Network Error Panel
+        self.net_err_frame = tk.Frame(self.main_frame)
+        self.lbl_net_err = tk.Label(
+            self.net_err_frame,
+            text="Two Devices Not Connected Properly.",
+            font=("Segoe UI", 12, "bold"), fg=self.danger_red
+        )
+        self.lbl_net_err.pack(pady=(15, 6))
+
+        self.btn_help = tk.Button(
+            self.net_err_frame, text="Help", font=("Segoe UI", 11, "bold"),
+            fg=self.sky_blue, relief="flat", bd=0, cursor="hand2",
+            command=self.show_help
+        )
+        self.btn_help.pack()
+
+        # Receive Panel
+        self.receive_frame = tk.Frame(self.main_frame)
+        self.lbl_code_hint = tk.Label(
+            self.receive_frame, text="Your 6-Digit Pairing Code",
+            font=("Segoe UI", 10)
+        )
+        self.lbl_code_hint.pack()
+
+        self.lbl_code = tk.Label(
+            self.receive_frame, text="000000",
+            font=("Segoe UI", 28, "bold"), fg=self.sky_blue
+        )
+        self.lbl_code.pack(pady=4)
+
+        recv_btn_row = tk.Frame(self.receive_frame)
+        recv_btn_row.pack(pady=4)
+        self.recv_btn_row = recv_btn_row
+
+        self.btn_new_code = tk.Button(
+            recv_btn_row, text="New code", font=("Segoe UI", 10, "bold"),
+            bg=self.sky_blue, fg="white", relief="flat", padx=14, pady=6,
+            cursor="hand2", command=self.generate_and_start_receiver
+        )
+        self.btn_new_code.pack(side="left", padx=6)
+
+        self.btn_history = tk.Button(
+            recv_btn_row, text="Transfer History", font=("Segoe UI", 10, "bold"),
+            bg=self.sky_blue, fg="white", relief="flat", padx=14, pady=6,
+            cursor="hand2", command=self.open_history
+        )
+        self.btn_history.pack(side="left", padx=6)
+
+        # Send Panel
+        self.send_frame = tk.Frame(self.main_frame)
+        pair_row = tk.Frame(self.send_frame)
+        pair_row.pack(pady=4)
+        self.pair_row = pair_row
+
+        self.entry_code = tk.Entry(
+            pair_row, font=("Segoe UI", 13), width=16, justify="center"
+        )
+        self.entry_code.pack(side="left", ipady=4, padx=(0, 8))
+
+        self.btn_connect = tk.Button(
+            pair_row, text="Connect", font=("Segoe UI", 10, "bold"),
+            bg=self.sky_blue, fg="white", relief="flat", padx=16, pady=6,
+            cursor="hand2", command=self.connect_to_receiver
+        )
+        self.btn_connect.pack(side="left")
+
+        self.transfer_ctrl_row = tk.Frame(self.send_frame)
+        self.btn_select_files = tk.Button(
+            self.transfer_ctrl_row, text="Select Files", font=("Segoe UI", 10, "bold"),
+            bg=self.sky_blue, fg="white", relief="flat", padx=14, pady=6,
+            cursor="hand2", command=self.select_files
+        )
+        self.btn_select_files.pack(side="left", padx=6)
+
+        self.btn_start_transfer = tk.Button(
+            self.transfer_ctrl_row, text="Start Transferring", font=("Segoe UI", 10, "bold"),
+            bg=self.sky_blue, fg="white", relief="flat", padx=14, pady=6,
+            cursor="hand2", command=self.toggle_transfer
+        )
+        self.btn_start_transfer.pack(side="left", padx=6)
+
+        # File Progress List Area (Scrollable)
+        self.list_container = tk.Frame(self.main_frame)
+        self.list_container.pack(fill="both", expand=True, pady=(12, 8))
+
+        self.canvas = tk.Canvas(self.list_container, highlightthickness=0)
+        self.scrollbar = ttk.Scrollbar(self.list_container, orient="vertical", command=self.canvas.yview)
+        self.scrollable_list = tk.Frame(self.canvas)
+
+        self.scrollable_list.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        )
+        self.canvas_window = self.canvas.create_window((0, 0), window=self.scrollable_list, anchor="nw")
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfig(self.canvas_window, width=e.width))
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.scrollbar.pack(side="right", fill="y")
+
+        # Footer
+        self.lbl_footer = tk.Label(
+            self.main_frame, text="Build by PEERLESS",
+            font=("Segoe UI", 10, "bold"), fg="#666666"
+        )
+        self.lbl_footer.pack(side="bottom", pady=(4, 0))
+
+    def apply_theme(self):
+        night = self.config.get("night_mode", False)
+        bg = "#121212" if night else "#FFFFFF"
+        fg = "#FFFFFF" if night else "#000000"
+        entry_bg = "#1E1E1E" if night else "#F5F9FC"
+
+        for w in [
+            self.root, self.main_frame, self.nav_frame, self.net_err_frame,
+            self.receive_frame, self.recv_btn_row, self.send_frame, self.pair_row,
+            self.transfer_ctrl_row, self.list_container, self.canvas, self.scrollable_list
+        ]:
+            w.configure(bg=bg)
+
+        self.lbl_title.configure(bg=bg)
+        self.lbl_net_err.configure(bg=bg)
+        self.btn_help.configure(bg=bg, activebackground=bg)
+        self.lbl_code_hint.configure(bg=bg, fg=fg)
+        self.lbl_code.configure(bg=bg)
+        self.lbl_footer.configure(bg=bg)
+        self.entry_code.configure(bg=entry_bg, fg=fg, insertbackground=fg)
+        self.render_file_list()
+
+    def is_network_ready(self) -> bool:
+        try:
+            hostname = socket.gethostname()
+            ips = socket.gethostbyname_ex(hostname)[2]
+            for ip in ips:
+                if not ip.startswith("127."):
+                    return True
+        except Exception:
+            pass
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("192.168.43.1", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            if ip and not ip.startswith("127."):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def reset_for_mode_switch(self):
+        self.stop_threads = True
+        self.cancel_flag = True
+        self.is_paired = False
+        self.is_transferring = False
+        self.peer_ip = None
+        if self.udp_sock:
+            try:
+                self.udp_sock.close()
+            except Exception:
+                pass
+            self.udp_sock = None
+        if self.tcp_server:
+            try:
+                self.tcp_server.close()
+            except Exception:
+                pass
+            self.tcp_server = None
+
+        self.active_items = [x for x in self.active_items if x["status"] in ("Pending", "Transferring")]
+        self.render_file_list()
+        self.update_controls_ui()
+
+    def switch_to_send(self):
+        if self.mode != "SEND":
+            self.reset_for_mode_switch()
+            self.entry_code.delete(0, tk.END)
+        self.mode = "SEND"
+        self.refresh_panels()
+
+    def switch_to_receive(self):
+        if self.mode != "RECEIVE":
+            self.reset_for_mode_switch()
+        self.mode = "RECEIVE"
+        self.refresh_panels()
+        if self.is_network_ready():
+            self.generate_and_start_receiver()
+
+    def refresh_panels(self):
+        self.net_err_frame.pack_forget()
+        self.receive_frame.pack_forget()
+        self.send_frame.pack_forget()
+
+        if self.mode == "NONE":
+            return
+
+        if not self.is_network_ready():
+            self.net_err_frame.pack(fill="x", before=self.list_container)
+        else:
+            if self.mode == "RECEIVE":
+                self.receive_frame.pack(fill="x", before=self.list_container)
+            elif self.mode == "SEND":
+                self.send_frame.pack(fill="x", before=self.list_container)
+        self.update_controls_ui()
+
+    def update_controls_ui(self):
+        if self.is_paired:
+            self.btn_new_code.configure(state="disabled", bg="#81D4FA")
+            self.transfer_ctrl_row.pack(pady=(8, 2))
+        else:
+            self.btn_new_code.configure(state="normal", bg=self.sky_blue)
+            self.transfer_ctrl_row.pack_forget()
+
+        self.btn_start_transfer.configure(
+            text="Cancel Transferring" if self.is_transferring else "Start Transferring"
+        )
+
+    def show_help(self):
+        messagebox.showinfo(
+            "How to Connect Two Devices",
+            "1. Connect both your PC and Phone to the same Wi-Fi network (with or without internet).\n\n"
+            "OR\n\n"
+            "2. Turn on Mobile Hotspot on your phone and connect your PC to that Hotspot via Wi-Fi.\n\n"
+            "Note: Bluetooth, Location, or Internet connection are not required."
+        )
+
+    def generate_and_start_receiver(self):
+        self.reset_for_mode_switch()
+        self.stop_threads = False
+        code = str(random.randint(100000, 999999))
+        self.current_code = code
+        self.lbl_code.configure(text=code)
+        threading.Thread(target=self._receiver_worker, args=(code,), daemon=True).start()
+
+    def _receiver_worker(self, code: str):
+        try:
+            time.sleep(0.15)
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            udp.bind(("0.0.0.0", UDP_PORT))
+            self.udp_sock = udp
+
+            tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp.bind(("0.0.0.0", TCP_PORT))
+            tcp.listen(5)
+            self.tcp_server = tcp
+
+            threading.Thread(target=self._tcp_accept_loop, args=(tcp,), daemon=True).start()
+
+            while not self.stop_threads:
+                try:
+                    data, addr = udp.recvfrom(1024)
+                    msg = data.decode("utf-8", errors="ignore").strip()
+                    if msg == f"PAIR:{code}":
+                        self.peer_ip = addr[0]
+                        udp.sendto(b"PAIRED_OK", addr)
+                        self.is_paired = True
+                        self.root.after(0, self.update_controls_ui)
+                        self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success"))
+                except OSError:
+                    break
+        except Exception:
+            if not self.stop_threads:
+                self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed to start receiver port"))
+
+    def _tcp_accept_loop(self, tcp: socket.socket):
+        while not self.stop_threads:
+            try:
+                client, _ = tcp.accept()
+                threading.Thread(target=self._handle_incoming_batch, args=(client,), daemon=True).start()
+            except OSError:
+                break
+
+    def _handle_incoming_batch(self, client: socket.socket):
+        try:
+            stream = DataStream(client)
+            header = stream.read_utf()
+            if header != "BATCH_REQUEST":
+                client.close()
+                return
+
+            file_count = stream.read_int()
+            total_size = stream.read_long()
+            preview = stream.read_utf()
+
+            decision_event = threading.Event()
+            decision_holder = [False]
+
+            def ask_user():
+                size_mb = total_size / (1024 * 1024)
+                ans = messagebox.askyesno(
+                    "Incoming File Request",
+                    f"Sender wants to send {file_count} file(s) ({size_mb:.2f} MB):\n\n"
+                    f"{preview}\n\nDo you want to accept?"
+                )
+                decision_holder[0] = ans
+                decision_event.set()
+
+            self.root.after(0, ask_user)
+            decision_event.wait()
+
+            if not decision_holder[0]:
+                stream.write_utf("DECLINED")
+                client.close()
+                return
+
+            # Clear previous finished batch from main screen
+            self.active_items = [x for x in self.active_items if x["status"] in ("Pending", "Transferring")]
+            stream.write_utf("ACCEPTED")
+            self.is_transferring = True
+            self.root.after(0, self.update_controls_ui)
+
+            recv_dir = self.config["receive_folder"]
+            os.makedirs(recv_dir, exist_ok=True)
+
+            for _ in range(file_count):
+                file_name = stream.read_utf()
+                file_size = stream.read_long()
+
+                item = {"name": file_name, "size": file_size, "progress": 0, "status": "Transferring"}
+                self.active_items.append(item)
+                self.root.after(0, self.render_file_list)
+
+                out_path = os.path.join(recv_dir, file_name)
+                counter = 1
+                while os.path.exists(out_path):
+                    out_path = os.path.join(recv_dir, f"({counter})_{file_name}")
+                    counter += 1
+
+                total_read = 0
+                try:
+                    with open(out_path, "wb") as f:
+                        while total_read < file_size:
+                            to_read = min(CHUNK_SIZE, file_size - total_read)
+                            chunk = stream.read_exact(to_read)
+                            f.write(chunk)
+                            total_read += len(chunk)
+                            item["progress"] = int((total_read * 100) / file_size) if file_size > 0 else 100
+                            self.root.after(0, self.render_file_list)
+
+                    item["progress"] = 100
+                    item["status"] = "Success"
+                    self.add_history("Received - Success", file_name)
+                except Exception:
+                    item["status"] = "Failed"
+                    self.add_history("Received - Failed", file_name)
+                self.root.after(0, self.render_file_list)
+        except Exception:
+            pass
+        finally:
+            self.is_transferring = False
+            self.root.after(0, self.update_controls_ui)
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def connect_to_receiver(self):
+        code = self.entry_code.get().strip()
+        if len(code) != 6 or not code.isdigit():
+            messagebox.showwarning("WifiSend", "Enter 6-digit code")
+            return
+        self.reset_for_mode_switch()
+        self.stop_threads = False
+        threading.Thread(target=self._connect_worker, args=(code,), daemon=True).start()
+
+    def _connect_worker(self, code: str):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(3.5)
+        msg = f"PAIR:{code}".encode("utf-8")
+
+        targets = {"255.255.255.255", "192.168.43.1", "192.168.137.1"}
+        try:
+            hostname = socket.gethostname()
+            for ip in socket.gethostbyname_ex(hostname)[2]:
+                parts = ip.split(".")
+                if len(parts) == 4:
+                    targets.add(f"{parts[0]}.{parts[1]}.{parts[2]}.255")
+        except Exception:
+            pass
+
+        for target in targets:
+            try:
+                sock.sendto(msg, (target, UDP_PORT))
+            except Exception:
+                pass
+
+        try:
+            data, addr = sock.recvfrom(1024)
+            if data.decode("utf-8", errors="ignore").strip() == "PAIRED_OK":
+                self.peer_ip = addr[0]
+                self.is_paired = True
+                self.root.after(0, self.update_controls_ui)
+                self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success"))
+            else:
+                self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed"))
+        except Exception:
+            self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed"))
+        finally:
+            sock.close()
+
+    def select_files(self):
+        paths = filedialog.askopenfilenames(title="Select Files to Send")
+        if not paths:
+            return
+        # Archive previously succeeded files when adding new batch
+        self.active_items = [x for x in self.active_items if x["status"] in ("Pending", "Transferring")]
+        for p in paths:
+            self.active_items.append({
+                "path": p,
+                "name": os.path.basename(p),
+                "size": os.path.getsize(p),
+                "progress": 0,
+                "status": "Pending"
+            })
+        self.render_file_list()
+
+    def toggle_transfer(self):
+        if self.is_transferring:
+            self.cancel_flag = True
+            self.is_transferring = False
+            self.update_controls_ui()
+            return
+
+        pending = [x for x in self.active_items if x["status"] != "Success"]
+        if not pending:
+            self.select_files()
+            return
+
+        if not self.peer_ip:
+            messagebox.showwarning("WifiSend", "Not paired with any device")
+            return
+
+        self.active_items = pending
+        self.cancel_flag = False
+        self.is_transferring = True
+        self.update_controls_ui()
+        threading.Thread(target=self._send_batch_worker, args=(pending,), daemon=True).start()
+
+    def _send_batch_worker(self, items):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(60)
+        try:
+            sock.connect((self.peer_ip, TCP_PORT))
+            stream = DataStream(sock)
+
+            total_size = sum(x["size"] for x in items)
+            preview = ", ".join(x["name"] for x in items[:3])
+            if len(items) > 3:
+                preview += f" +{len(items) - 3} more"
+
+            stream.write_utf("BATCH_REQUEST")
+            stream.write_int(len(items))
+            stream.write_long(total_size)
+            stream.write_utf(preview)
+
+            for x in items:
+                x["status"] = "Waiting Approval"
+            self.root.after(0, self.render_file_list)
+
+            decision = stream.read_utf()
+            if decision != "ACCEPTED":
+                for x in items:
+                    x["status"] = "Failed"
+                    self.add_history("Sent - Declined", x["name"])
+                self.root.after(0, self.render_file_list)
+                self.root.after(0, lambda: messagebox.showwarning("WifiSend", "Receiver declined transfer"))
+                return
+
+            for item in items:
+                if self.cancel_flag:
+                    item["status"] = "Failed"
+                    self.add_history("Sent - Cancelled", item["name"])
+                    break
+
+                item["status"] = "Transferring"
+                self.root.after(0, self.render_file_list)
+
+                try:
+                    stream.write_utf(item["name"])
+                    stream.write_long(item["size"])
+
+                    sent = 0
+                    with open(item["path"], "rb") as f:
+                        while True:
+                            if self.cancel_flag:
+                                raise InterruptedError("Cancelled")
+                            chunk = f.read(CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            sock.sendall(chunk)
+                            sent += len(chunk)
+                            item["progress"] = int((sent * 100) / item["size"]) if item["size"] > 0 else 100
+                            self.root.after(0, self.render_file_list)
+
+                    item["progress"] = 100
+                    item["status"] = "Success"
+                    self.add_history("Sent - Success", item["name"])
+                except Exception:
+                    item["status"] = "Failed"
+                    self.add_history("Sent - Failed", item["name"])
+                    break
+                self.root.after(0, self.render_file_list)
+        except Exception:
+            self.root.after(0, lambda: messagebox.showerror("WifiSend", "Transfer Failed"))
+        finally:
+            self.is_transferring = False
+            self.root.after(0, self.update_controls_ui)
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def render_file_list(self):
+        for w in self.scrollable_list.winfo_children():
+            w.destroy()
+
+        night = self.config.get("night_mode", False)
+        card_bg = "#1E1E1E" if night else "#F5F9FC"
+        fg = "#FFFFFF" if night else "#000000"
+
+        for item in self.active_items:
+            card = tk.Frame(self.scrollable_list, bg=card_bg, padx=10, pady=8, highlightbackground="#81D4FA", highlightthickness=1)
+            card.pack(fill="x", pady=4)
+
+            status = item["status"]
+            pct = item["progress"]
+            if status == "Pending":
+                status_text = "Pending (0%)"
+            elif status == "Waiting Approval":
+                status_text = "Waiting for Receiver Approval..."
+            elif status == "Transferring":
+                status_text = f"Transferring ({pct}%)"
+            elif status == "Success":
+                status_text = "Success (100%)"
+            else:
+                status_text = f"Failed ({pct}%)"
+
+            lbl_st = tk.Label(card, text=status_text, font=("Segoe UI", 9, "bold"), bg=card_bg, fg=self.sky_blue, anchor="w")
+            lbl_st.pack(fill="x")
+
+            lbl_nm = tk.Label(card, text=item["name"], font=("Segoe UI", 10, "bold"), bg=card_bg, fg=fg, anchor="w")
+            lbl_nm.pack(fill="x", pady=(2, 4))
+
+            pb = ttk.Progressbar(card, maximum=100, value=pct)
+            pb.pack(fill="x")
+
+    def add_history(self, status: str, file_name: str):
+        records = self.load_json(self.history_path, [])
+        records.insert(0, {
+            "status": status,
+            "name": file_name,
+            "time": datetime.now().strftime("%d %b %Y, %I:%M %p")
+        })
+        self.save_json(self.history_path, records)
+
+    def open_history(self):
+        win = tk.Toplevel(self.root)
+        win.title("Transfer History - WifiSend")
+        win.geometry("520x460")
+        night = self.config.get("night_mode", False)
+        bg = "#121212" if night else "#FFFFFF"
+        card_bg = "#1E1E1E" if night else "#F5F9FC"
+        fg = "#FFFFFF" if night else "#000000"
+        win.configure(bg=bg)
+
+        top = tk.Frame(win, bg=bg, padx=15, pady=12)
+        top.pack(fill="x")
+
+        tk.Label(top, text="Transfer History", font=("Segoe UI", 16, "bold"), bg=bg, fg=self.sky_blue).pack(side="left")
+
+        def clear_all():
+            self.save_json(self.history_path, [])
+            refresh_list()
+
+        tk.Button(
+            top, text="Clear History", font=("Segoe UI", 9, "bold"),
+            bg=self.sky_blue, fg="white", relief="flat", padx=12, pady=5,
+            cursor="hand2", command=clear_all
+        ).pack(side="right")
+
+        canvas = tk.Canvas(win, bg=bg, highlightthickness=0)
+        sb = ttk.Scrollbar(win, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=bg, padx=15)
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        c_win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(c_win, width=e.width))
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        def refresh_list():
+            for w in inner.winfo_children():
+                w.destroy()
+            records = self.load_json(self.history_path, [])
+            if not records:
+                tk.Label(inner, text="No transfer history yet.", bg=bg, fg="#888888", font=("Segoe UI", 11)).pack(pady=30)
+                return
+
+            for idx, rec in enumerate(records):
+                card = tk.Frame(inner, bg=card_bg, padx=10, pady=8, highlightbackground="#81D4FA", highlightthickness=1)
+                card.pack(fill="x", pady=4)
+
+                row1 = tk.Frame(card, bg=card_bg)
+                row1.pack(fill="x")
+                tk.Label(row1, text=rec.get("status", ""), font=("Segoe UI", 9, "bold"), bg=card_bg, fg=self.sky_blue).pack(side="left")
+
+                def make_del(i):
+                    return lambda: delete_one(i)
+
+                tk.Button(
+                    row1, text="Delete", font=("Segoe UI", 8, "bold"),
+                    bg=self.danger_red, fg="white", relief="flat", padx=8, pady=2,
+                    cursor="hand2", command=make_del(idx)
+                ).pack(side="right")
+
+                tk.Label(card, text=rec.get("name", ""), font=("Segoe UI", 10, "bold"), bg=card_bg, fg=fg, anchor="w").pack(fill="x", pady=2)
+                tk.Label(card, text=rec.get("time", ""), font=("Segoe UI", 8), bg=card_bg, fg="#888888", anchor="w").pack(fill="x")
+
+        def delete_one(index):
+            records = self.load_json(self.history_path, [])
+            if 0 <= index < len(records):
+                records.pop(index)
+                self.save_json(self.history_path, records)
+                refresh_list()
+
+        refresh_list()
+
+    def open_settings(self):
+        win = tk.Toplevel(self.root)
+        win.title("Settings - WifiSend")
+        win.geometry("480x320")
+        night = self.config.get("night_mode", False)
+        bg = "#121212" if night else "#FFFFFF"
+        fg = "#FFFFFF" if night else "#000000"
+        win.configure(bg=bg, padx=20, pady=15)
+
+        tk.Label(win, text="Settings", font=("Segoe UI", 16, "bold"), bg=bg, fg=self.sky_blue).pack(anchor="w", pady=(0, 12))
+
+        night_var = tk.BooleanVar(value=night)
+
+        def on_night_toggle():
+            self.config["night_mode"] = night_var.get()
+            self.save_json(self.config_path, self.config)
+            self.apply_theme()
+            win.destroy()
+            self.open_settings()
+
+        tk.Checkbutton(
+            win, text="Night Mode", variable=night_var,
+            font=("Segoe UI", 11), bg=bg, fg=fg, selectcolor=bg,
+            activebackground=bg, activeforeground=fg, command=on_night_toggle
+        ).pack(anchor="w", pady=6)
+
+        tk.Label(win, text="Receive Folder Location:", font=("Segoe UI", 10, "bold"), bg=bg, fg=fg).pack(anchor="w", pady=(12, 4))
+        lbl_folder = tk.Label(win, text=self.config["receive_folder"], font=("Segoe UI", 9), bg=bg, fg=self.sky_blue, wraplength=420, justify="left")
+        lbl_folder.pack(anchor="w")
+
+        btn_row = tk.Frame(win, bg=bg)
+        btn_row.pack(anchor="w", pady=10)
+
+        def change_folder():
+            folder = filedialog.askdirectory(title="Select Receive Folder")
+            if folder:
+                self.config["receive_folder"] = folder
+                self.save_json(self.config_path, self.config)
+                lbl_folder.configure(text=folder)
+
+        def open_folder():
+            os.makedirs(self.config["receive_folder"], exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(self.config["receive_folder"])
+            else:
+                subprocess.Popen(["xdg-open", self.config["receive_folder"]])
+
+        tk.Button(
+            btn_row, text="Change Receive Folder", font=("Segoe UI", 9, "bold"),
+            bg=self.sky_blue, fg="white", relief="flat", padx=12, pady=6,
+            cursor="hand2", command=change_folder
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            btn_row, text="Open Folder", font=("Segoe UI", 9, "bold"),
+            bg=self.sky_blue, fg="white", relief="flat", padx=12, pady=6,
+            cursor="hand2", command=open_folder
+        ).pack(side="left")
+
+    def on_close(self):
+        self.reset_for_mode_switch()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = WifiSendPCApp(root)
+    root.mainloop()
 
