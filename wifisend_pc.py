@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import time
@@ -13,6 +14,7 @@ from tkinter import ttk, filedialog, messagebox
 
 UDP_PORT = 45678
 TCP_PORT = 45679
+MCAST_GRP = "239.255.255.250"
 CHUNK_SIZE = 65536
 
 
@@ -22,6 +24,75 @@ def resource_path(relative_path):
     except Exception:
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
+
+
+def ensure_firewall_and_network_rules():
+    """Automatically adds Inbound/Outbound rules for both Private & Public profiles on Windows."""
+    if sys.platform != "win32":
+        return
+    try:
+        exe_path = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+        # Add firewall rules silently (works if elevated or allowed by policy)
+        cmds = [
+            f'netsh advfirewall firewall show rule name="WifiSend_In" >nul 2>&1 || '
+            f'netsh advfirewall firewall add rule name="WifiSend_In" dir=in action=allow program="{exe_path}" enable=yes profile=any',
+            f'netsh advfirewall firewall show rule name="WifiSend_Out" >nul 2>&1 || '
+            f'netsh advfirewall firewall add rule name="WifiSend_Out" dir=out action=allow program="{exe_path}" enable=yes profile=any'
+        ]
+        for c in cmds:
+            subprocess.Popen(c, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def get_all_local_ipv4s():
+    """Finds all active IPv4 addresses across RJ45, USB Wi-Fi dongles, and hotspots."""
+    ips = set()
+    try:
+        hostname = socket.gethostname()
+        for ip in socket.gethostbyname_ex(hostname)[2]:
+            if not ip.startswith("127.") and not ip.startswith("169.254."):
+                ips.add(ip)
+    except Exception:
+        pass
+
+    if sys.platform == "win32":
+        try:
+            out = subprocess.check_output("ipconfig", shell=True, text=True, errors="ignore")
+            for match in re.findall(r"IPv4 Address[.\s]*:\s*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", out):
+                if not match.startswith("127.") and not match.startswith("169.254."):
+                    ips.add(match)
+        except Exception:
+            pass
+
+    for probe_ip in ("8.8.8.8", "192.168.1.1", "192.168.0.1", "192.168.43.1", "192.168.137.1"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect((probe_ip, 80))
+            ip = s.getsockname()[0]
+            s.close()
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                ips.add(ip)
+        except Exception:
+            pass
+
+    return list(ips)
+
+
+def get_all_broadcast_targets():
+    targets = {
+        "255.255.255.255",
+        MCAST_GRP,
+        "192.168.43.1", "192.168.43.255",
+        "192.168.137.1", "192.168.137.255",
+        "192.168.1.255", "192.168.0.255"
+    }
+    for ip in get_all_local_ipv4s():
+        parts = ip.split(".")
+        if len(parts) == 4:
+            targets.add(f"{parts[0]}.{parts[1]}.{parts[2]}.255")
+            targets.add(f"{parts[0]}.{parts[1]}.{parts[2]}.1")
+    return list(targets)
 
 
 class DataStream:
@@ -63,7 +134,6 @@ class DataStream:
 
 
 def sanitize_filename(name: str) -> str:
-    """Removes characters invalid on Windows file systems while keeping Bangla/Unicode intact."""
     invalid_chars = '<>:"/\\|?*'
     cleaned = "".join("_" if c in invalid_chars or ord(c) < 32 else c for c in name).strip()
     return cleaned if cleaned else f"file_{int(time.time())}"
@@ -75,6 +145,8 @@ class WifiSendPCApp:
         self.root.title("WifiSend")
         self.root.geometry("680x580")
         self.root.minsize(600, 520)
+
+        ensure_firewall_and_network_rules()
 
         self.ico_file = resource_path("app_icon.ico")
         self.png_file = resource_path("app_icon.png")
@@ -310,24 +382,7 @@ class WifiSendPCApp:
         self.rebuild_file_list()
 
     def is_network_ready(self) -> bool:
-        try:
-            hostname = socket.gethostname()
-            ips = socket.gethostbyname_ex(hostname)[2]
-            for ip in ips:
-                if not ip.startswith("127."):
-                    return True
-        except Exception:
-            pass
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("192.168.43.1", 80))
-            ip = s.getsockname()[0]
-            s.close()
-            if ip and not ip.startswith("127."):
-                return True
-        except Exception:
-            pass
-        return False
+        return len(get_all_local_ipv4s()) > 0
 
     def reset_for_mode_switch(self):
         self.stop_threads = True
@@ -399,7 +454,7 @@ class WifiSendPCApp:
     def show_help(self):
         messagebox.showinfo(
             "How to Connect Two Devices",
-            "1. Connect both your PC and Phone to the same Wi-Fi network (with or without internet).\n\n"
+            "1. Connect both your PC (via Wi-Fi Dongle or RJ45 Cable) and Phone to the same Wi-Fi network (Private or Public).\n\n"
             "OR\n\n"
             "2. Turn on Mobile Hotspot on your phone and connect your PC to that Hotspot via Wi-Fi.\n\n"
             "Note: Bluetooth, Location, or Internet connection are not required.",
@@ -414,12 +469,46 @@ class WifiSendPCApp:
         self.lbl_code.configure(text=code)
         threading.Thread(target=self._receiver_worker, args=(code,), daemon=True).start()
 
+    def _create_multicast_udp_socket(self) -> socket.socket:
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        udp.bind(("0.0.0.0", UDP_PORT))
+        # Join multicast group on all local interfaces (bypasses Public Wi-Fi broadcast blocks)
+        for ip in get_all_local_ipv4s():
+            try:
+                mreq = socket.inet_aton(MCAST_GRP) + socket.inet_aton(ip)
+                udp.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            except Exception:
+                pass
+        return udp
+
+    def _send_on_all_interfaces(self, udp: socket.socket, payload: bytes):
+        targets = get_all_broadcast_targets()
+        local_ips = get_all_local_ipv4s()
+        for target in targets:
+            try:
+                udp.sendto(payload, (target, UDP_PORT))
+            except Exception:
+                pass
+        # Explicitly route multicast through each interface (RJ45 + USB Wi-Fi Dongle)
+        for lip in local_ips:
+            try:
+                udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(lip))
+                udp.sendto(payload, (MCAST_GRP, UDP_PORT))
+            except Exception:
+                pass
+
+    def _receiver_beacon_loop(self, udp: socket.socket, code: str):
+        beacon_msg = f"BEACON:{code}".encode("utf-8")
+        while not self.stop_threads and not self.is_paired:
+            self._send_on_all_interfaces(udp, beacon_msg)
+            time.sleep(0.9)
+
     def _receiver_worker(self, code: str):
         try:
             time.sleep(0.15)
-            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            udp.bind(("0.0.0.0", UDP_PORT))
+            udp = self._create_multicast_udp_socket()
             self.udp_sock = udp
 
             tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -429,6 +518,7 @@ class WifiSendPCApp:
             self.tcp_server = tcp
 
             threading.Thread(target=self._tcp_accept_loop, args=(tcp,), daemon=True).start()
+            threading.Thread(target=self._receiver_beacon_loop, args=(udp, code), daemon=True).start()
 
             while not self.stop_threads:
                 try:
@@ -437,19 +527,40 @@ class WifiSendPCApp:
                     if msg == f"PAIR:{code}":
                         self.peer_ip = addr[0]
                         udp.sendto(b"PAIRED_OK", addr)
-                        self.is_paired = True
-                        self.root.after(0, self.update_controls_ui)
-                        self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success", parent=self.root))
+                        if not self.is_paired:
+                            self.is_paired = True
+                            self.root.after(0, self.update_controls_ui)
+                            self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success", parent=self.root))
+                    elif msg == f"PULL_TRANSFER:{code}":
+                        # Reverse TCP fallback: PC connects outbound to Mobile when Public Firewall blocks inbound TCP
+                        self.peer_ip = addr[0]
+                        threading.Thread(target=self._reverse_pull_from_sender, args=(addr[0],), daemon=True).start()
                 except OSError:
                     break
         except Exception:
             if not self.stop_threads:
                 self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed to start receiver port", parent=self.root))
 
+    def _reverse_pull_from_sender(self, sender_ip: str):
+        """Connects outbound from PC to Phone's TCP port so Windows Public Firewall never blocks transfer."""
+        if self.is_transferring:
+            return
+        try:
+            client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            client.settimeout(15.0)
+            client.connect((sender_ip, TCP_PORT))
+            self._handle_incoming_batch(client)
+        except Exception:
+            pass
+
     def _tcp_accept_loop(self, tcp: socket.socket):
         while not self.stop_threads:
             try:
-                client, _ = tcp.accept()
+                client, addr = tcp.accept()
+                if not self.is_paired:
+                    self.peer_ip = addr[0]
+                    self.is_paired = True
+                    self.root.after(0, self.update_controls_ui)
                 client.settimeout(60.0)
                 threading.Thread(target=self._handle_incoming_batch, args=(client,), daemon=True).start()
             except OSError:
@@ -568,40 +679,45 @@ class WifiSendPCApp:
         threading.Thread(target=self._connect_worker, args=(code,), daemon=True).start()
 
     def _connect_worker(self, code: str):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.settimeout(3.5)
+        try:
+            sock = self._create_multicast_udp_socket()
+        except Exception:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.bind(("0.0.0.0", 0))
+
+        sock.settimeout(0.7)
         msg = f"PAIR:{code}".encode("utf-8")
 
-        targets = {"255.255.255.255", "192.168.43.1", "192.168.137.1"}
-        try:
-            hostname = socket.gethostname()
-            for ip in socket.gethostbyname_ex(hostname)[2]:
-                parts = ip.split(".")
-                if len(parts) == 4:
-                    targets.add(f"{parts[0]}.{parts[1]}.{parts[2]}.255")
-        except Exception:
-            pass
+        deadline = time.time() + 5.0
+        paired_ip = None
 
-        for target in targets:
+        while time.time() < deadline and not self.stop_threads:
+            self._send_on_all_interfaces(sock, msg)
             try:
-                sock.sendto(msg, (target, UDP_PORT))
+                data, addr = sock.recvfrom(1024)
+                resp = data.decode("utf-8", errors="ignore").strip()
+                if resp == "PAIRED_OK" or resp == f"BEACON:{code}":
+                    paired_ip = addr[0]
+                    try:
+                        sock.sendto(msg, (paired_ip, UDP_PORT))
+                    except Exception:
+                        pass
+                    break
+            except socket.timeout:
+                continue
             except Exception:
-                pass
+                break
 
-        try:
-            data, addr = sock.recvfrom(1024)
-            if data.decode("utf-8", errors="ignore").strip() == "PAIRED_OK":
-                self.peer_ip = addr[0]
-                self.is_paired = True
-                self.root.after(0, self.update_controls_ui)
-                self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success", parent=self.root))
-            else:
-                self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed", parent=self.root))
-        except Exception:
+        sock.close()
+        if paired_ip:
+            self.peer_ip = paired_ip
+            self.is_paired = True
+            self.root.after(0, self.update_controls_ui)
+            self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success", parent=self.root))
+        else:
             self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed", parent=self.root))
-        finally:
-            sock.close()
 
     def select_files(self):
         paths = filedialog.askopenfilenames(title="Select Files to Send", parent=self.root)
