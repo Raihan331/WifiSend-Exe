@@ -66,12 +66,18 @@ class WifiSendPCApp:
         self.root.geometry("680x580")
         self.root.minsize(600, 520)
 
-        # App Icon
-        icon_file = resource_path("app_icon.png")
-        if os.path.exists(icon_file):
+        # Set Window & Taskbar Icon properly
+        ico_file = resource_path("app_icon.ico")
+        png_file = resource_path("app_icon.png")
+        if os.path.exists(ico_file):
             try:
-                img = tk.PhotoImage(file=icon_file)
-                self.root.iconphoto(False, img)
+                self.root.iconbitmap(ico_file)
+            except Exception:
+                pass
+        if os.path.exists(png_file):
+            try:
+                self._icon_img = tk.PhotoImage(file=png_file)
+                self.root.iconphoto(True, self._icon_img)
             except Exception:
                 pass
 
@@ -98,8 +104,8 @@ class WifiSendPCApp:
         self.udp_sock = None
         self.tcp_server = None
         self.stop_threads = False
-        self.selected_files = []  # list of dicts: {path, name, size, progress, status}
-        self.active_items = []    # displayed items in main list
+        self.active_items = []
+        self.item_widgets = {}  # id -> {"lbl_status": Label, "pb": Progressbar}
 
         # Colors
         self.sky_blue = "#03A9F4"
@@ -127,18 +133,15 @@ class WifiSendPCApp:
             pass
 
     def build_ui(self):
-        # Main Container
         self.main_frame = tk.Frame(self.root, padx=20, pady=15)
         self.main_frame.pack(fill="both", expand=True)
 
-        # Header
         self.lbl_title = tk.Label(
             self.main_frame, text="WifiSend",
             font=("Segoe UI", 22, "bold"), fg=self.sky_blue
         )
         self.lbl_title.pack(pady=(0, 12))
 
-        # Top 3 Navigation Buttons
         nav_frame = tk.Frame(self.main_frame)
         nav_frame.pack(fill="x", pady=(0, 12))
         self.nav_frame = nav_frame
@@ -294,7 +297,7 @@ class WifiSendPCApp:
         self.lbl_code.configure(bg=bg)
         self.lbl_footer.configure(bg=bg)
         self.entry_code.configure(bg=entry_bg, fg=fg, insertbackground=fg)
-        self.render_file_list()
+        self.rebuild_file_list()
 
     def is_network_ready(self) -> bool:
         try:
@@ -336,7 +339,7 @@ class WifiSendPCApp:
             self.tcp_server = None
 
         self.active_items = [x for x in self.active_items if x["status"] in ("Pending", "Transferring")]
-        self.render_file_list()
+        self.rebuild_file_list()
         self.update_controls_ui()
 
     def switch_to_send(self):
@@ -473,8 +476,9 @@ class WifiSendPCApp:
                 client.close()
                 return
 
-            # Clear previous finished batch from main screen
             self.active_items = [x for x in self.active_items if x["status"] in ("Pending", "Transferring")]
+            self.root.after(0, self.rebuild_file_list)
+
             stream.write_utf("ACCEPTED")
             self.is_transferring = True
             self.root.after(0, self.update_controls_ui)
@@ -486,9 +490,10 @@ class WifiSendPCApp:
                 file_name = stream.read_utf()
                 file_size = stream.read_long()
 
-                item = {"name": file_name, "size": file_size, "progress": 0, "status": "Transferring"}
+                item_id = str(time.time_ns())
+                item = {"id": item_id, "name": file_name, "size": file_size, "progress": 0, "status": "Transferring"}
                 self.active_items.append(item)
-                self.root.after(0, self.render_file_list)
+                self.root.after(0, self.rebuild_file_list)
 
                 out_path = os.path.join(recv_dir, file_name)
                 counter = 1
@@ -497,6 +502,7 @@ class WifiSendPCApp:
                     counter += 1
 
                 total_read = 0
+                last_pct = -1
                 try:
                     with open(out_path, "wb") as f:
                         while total_read < file_size:
@@ -504,8 +510,11 @@ class WifiSendPCApp:
                             chunk = stream.read_exact(to_read)
                             f.write(chunk)
                             total_read += len(chunk)
-                            item["progress"] = int((total_read * 100) / file_size) if file_size > 0 else 100
-                            self.root.after(0, self.render_file_list)
+                            pct = int((total_read * 100) / file_size) if file_size > 0 else 100
+                            if pct != last_pct:
+                                last_pct = pct
+                                item["progress"] = pct
+                                self.root.after(0, lambda i=item: self.update_single_item_ui(i))
 
                     item["progress"] = 100
                     item["status"] = "Success"
@@ -513,7 +522,7 @@ class WifiSendPCApp:
                 except Exception:
                     item["status"] = "Failed"
                     self.add_history("Received - Failed", file_name)
-                self.root.after(0, self.render_file_list)
+                self.root.after(0, lambda i=item: self.update_single_item_ui(i))
         except Exception:
             pass
         finally:
@@ -573,17 +582,17 @@ class WifiSendPCApp:
         paths = filedialog.askopenfilenames(title="Select Files to Send")
         if not paths:
             return
-        # Archive previously succeeded files when adding new batch
         self.active_items = [x for x in self.active_items if x["status"] in ("Pending", "Transferring")]
         for p in paths:
             self.active_items.append({
+                "id": str(time.time_ns()),
                 "path": p,
                 "name": os.path.basename(p),
                 "size": os.path.getsize(p),
                 "progress": 0,
                 "status": "Pending"
             })
-        self.render_file_list()
+        self.rebuild_file_list()
 
     def toggle_transfer(self):
         if self.is_transferring:
@@ -602,6 +611,7 @@ class WifiSendPCApp:
             return
 
         self.active_items = pending
+        self.rebuild_file_list()
         self.cancel_flag = False
         self.is_transferring = True
         self.update_controls_ui()
@@ -626,14 +636,14 @@ class WifiSendPCApp:
 
             for x in items:
                 x["status"] = "Waiting Approval"
-            self.root.after(0, self.render_file_list)
+                self.root.after(0, lambda i=x: self.update_single_item_ui(i))
 
             decision = stream.read_utf()
             if decision != "ACCEPTED":
                 for x in items:
                     x["status"] = "Failed"
                     self.add_history("Sent - Declined", x["name"])
-                self.root.after(0, self.render_file_list)
+                    self.root.after(0, lambda i=x: self.update_single_item_ui(i))
                 self.root.after(0, lambda: messagebox.showwarning("WifiSend", "Receiver declined transfer"))
                 return
 
@@ -641,16 +651,18 @@ class WifiSendPCApp:
                 if self.cancel_flag:
                     item["status"] = "Failed"
                     self.add_history("Sent - Cancelled", item["name"])
+                    self.root.after(0, lambda i=item: self.update_single_item_ui(i))
                     break
 
                 item["status"] = "Transferring"
-                self.root.after(0, self.render_file_list)
+                self.root.after(0, lambda i=item: self.update_single_item_ui(i))
 
                 try:
                     stream.write_utf(item["name"])
                     stream.write_long(item["size"])
 
                     sent = 0
+                    last_pct = -1
                     with open(item["path"], "rb") as f:
                         while True:
                             if self.cancel_flag:
@@ -660,8 +672,11 @@ class WifiSendPCApp:
                                 break
                             sock.sendall(chunk)
                             sent += len(chunk)
-                            item["progress"] = int((sent * 100) / item["size"]) if item["size"] > 0 else 100
-                            self.root.after(0, self.render_file_list)
+                            pct = int((sent * 100) / item["size"]) if item["size"] > 0 else 100
+                            if pct != last_pct:
+                                last_pct = pct
+                                item["progress"] = pct
+                                self.root.after(0, lambda i=item: self.update_single_item_ui(i))
 
                     item["progress"] = 100
                     item["status"] = "Success"
@@ -669,8 +684,9 @@ class WifiSendPCApp:
                 except Exception:
                     item["status"] = "Failed"
                     self.add_history("Sent - Failed", item["name"])
+                    self.root.after(0, lambda i=item: self.update_single_item_ui(i))
                     break
-                self.root.after(0, self.render_file_list)
+                self.root.after(0, lambda i=item: self.update_single_item_ui(i))
         except Exception:
             self.root.after(0, lambda: messagebox.showerror("WifiSend", "Transfer Failed"))
         finally:
@@ -681,9 +697,25 @@ class WifiSendPCApp:
             except Exception:
                 pass
 
-    def render_file_list(self):
+    def _format_status_text(self, item):
+        status = item["status"]
+        pct = item["progress"]
+        if status == "Pending":
+            return "Pending (0%)"
+        elif status == "Waiting Approval":
+            return "Waiting for Receiver Approval..."
+        elif status == "Transferring":
+            return f"Transferring ({pct}%)"
+        elif status == "Success":
+            return "Success (100%)"
+        else:
+            return f"Failed ({pct}%)"
+
+    # Only builds cards when items are added/removed (prevents flickering)
+    def rebuild_file_list(self):
         for w in self.scrollable_list.winfo_children():
             w.destroy()
+        self.item_widgets.clear()
 
         night = self.config.get("night_mode", False)
         card_bg = "#1E1E1E" if night else "#F5F9FC"
@@ -693,27 +725,28 @@ class WifiSendPCApp:
             card = tk.Frame(self.scrollable_list, bg=card_bg, padx=10, pady=8, highlightbackground="#81D4FA", highlightthickness=1)
             card.pack(fill="x", pady=4)
 
-            status = item["status"]
-            pct = item["progress"]
-            if status == "Pending":
-                status_text = "Pending (0%)"
-            elif status == "Waiting Approval":
-                status_text = "Waiting for Receiver Approval..."
-            elif status == "Transferring":
-                status_text = f"Transferring ({pct}%)"
-            elif status == "Success":
-                status_text = "Success (100%)"
-            else:
-                status_text = f"Failed ({pct}%)"
-
-            lbl_st = tk.Label(card, text=status_text, font=("Segoe UI", 9, "bold"), bg=card_bg, fg=self.sky_blue, anchor="w")
+            lbl_st = tk.Label(card, text=self._format_status_text(item), font=("Segoe UI", 9, "bold"), bg=card_bg, fg=self.sky_blue, anchor="w")
             lbl_st.pack(fill="x")
 
             lbl_nm = tk.Label(card, text=item["name"], font=("Segoe UI", 10, "bold"), bg=card_bg, fg=fg, anchor="w")
             lbl_nm.pack(fill="x", pady=(2, 4))
 
-            pb = ttk.Progressbar(card, maximum=100, value=pct)
+            pb = ttk.Progressbar(card, maximum=100, value=item["progress"])
             pb.pack(fill="x")
+
+            self.item_widgets[item["id"]] = {"lbl_status": lbl_st, "pb": pb}
+
+    # Updates only progress & text smoothly in-place without recreating widgets
+    def update_single_item_ui(self, item):
+        widgets = self.item_widgets.get(item["id"])
+        if not widgets:
+            self.rebuild_file_list()
+            return
+        try:
+            widgets["lbl_status"].configure(text=self._format_status_text(item))
+            widgets["pb"]["value"] = item["progress"]
+        except Exception:
+            pass
 
     def add_history(self, status: str, file_name: str):
         records = self.load_json(self.history_path, [])
@@ -864,4 +897,3 @@ if __name__ == "__main__":
     root = tk.Tk()
     app = WifiSendPCApp(root)
     root.mainloop()
-
