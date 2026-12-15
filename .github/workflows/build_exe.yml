@@ -24,9 +24,16 @@ jobs:
           pip install pyinstaller pillow
 
       - name: Build WifiSend.exe
+        shell: pwsh
         run: |
-          python -c "from PIL import Image; img = Image.open('app_icon.png'); img.save('app_icon.ico', format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (32, 32)])"
-          pyinstaller --noconfirm --onefile --windowed --name "WifiSend" --icon="app_icon.ico" --add-data "app_icon.png;." wifisend_pc.py
+          $iconFile = Get-ChildItem -Path . -Include app_icon.png,app_icon.jpg,app_icon.jpeg -File -Recurse | Select-Object -First 1
+          if ($iconFile) {
+            Copy-Item $iconFile.FullName -Destination "app_icon.png" -Force
+            python -c "from PIL import Image; img = Image.open('app_icon.png'); img.save('app_icon.ico', format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (32, 32)])"
+            pyinstaller --noconfirm --onefile --windowed --name "WifiSend" --icon="app_icon.ico" --add-data "app_icon.png;." wifisend_pc.py
+          } else {
+            pyinstaller --noconfirm --onefile --windowed --name "WifiSend" wifisend_pc.py
+          }
 
       - name: Upload WifiSend.exe
         uses: actions/upload-artifact@v4
