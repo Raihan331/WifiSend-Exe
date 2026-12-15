@@ -26,21 +26,59 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 
-def ensure_firewall_and_network_rules():
-    """Automatically adds Inbound/Outbound rules for both Private & Public profiles on Windows."""
+def apply_windows_network_profiles(allow_private: bool, allow_public: bool, interactive: bool = False):
+    """Applies Windows Firewall profile rules (Private, Public, or both) for WifiSend.exe."""
     if sys.platform != "win32":
         return
+
+    exe_path = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+
+    profiles = []
+    if allow_private:
+        profiles.append("private")
+    if allow_public:
+        profiles.append("public")
+
+    if not profiles:
+        # Remove rules if both are unchecked
+        ps_cmd = (
+            'Remove-NetFirewallRule -DisplayName "WifiSend_In" -ErrorAction SilentlyContinue; '
+            'Remove-NetFirewallRule -DisplayName "WifiSend_Out" -ErrorAction SilentlyContinue;'
+        )
+    else:
+        profile_str = ",".join(profiles)
+        # Also set active connection profile if only one specific mode is chosen
+        set_net_cat = ""
+        if allow_private and not allow_public:
+            set_net_cat = 'Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue; '
+        elif allow_public and not allow_private:
+            set_net_cat = 'Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory Public -ErrorAction SilentlyContinue; '
+
+        ps_cmd = (
+            f'{set_net_cat}'
+            f'netsh advfirewall firewall delete rule name="WifiSend_In" >$null 2>&1; '
+            f'netsh advfirewall firewall delete rule name="WifiSend_Out" >$null 2>&1; '
+            f'netsh advfirewall firewall add rule name="WifiSend_In" dir=in action=allow program="{exe_path}" enable=yes profile={profile_str}; '
+            f'netsh advfirewall firewall add rule name="WifiSend_Out" dir=out action=allow program="{exe_path}" enable=yes profile={profile_str};'
+        )
+
     try:
-        exe_path = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
-        # Add firewall rules silently (works if elevated or allowed by policy)
-        cmds = [
-            f'netsh advfirewall firewall show rule name="WifiSend_In" >nul 2>&1 || '
-            f'netsh advfirewall firewall add rule name="WifiSend_In" dir=in action=allow program="{exe_path}" enable=yes profile=any',
-            f'netsh advfirewall firewall show rule name="WifiSend_Out" >nul 2>&1 || '
-            f'netsh advfirewall firewall add rule name="WifiSend_Out" dir=out action=allow program="{exe_path}" enable=yes profile=any'
-        ]
-        for c in cmds:
-            subprocess.Popen(c, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Try running directly first
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+            capture_output=True, text=True
+        )
+        # If access denied and user explicitly clicked Apply in Settings, request UAC elevation
+        if res.returncode != 0 and interactive:
+            escaped_ps = ps_cmd.replace('"', '\\"')
+            elevate_cmd = (
+                f'Start-Process powershell -Verb RunAs -WindowStyle Hidden '
+                f'-ArgumentList "-NoProfile -WindowStyle Hidden -Command {escaped_ps}"'
+            )
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", elevate_cmd],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
     except Exception:
         pass
 
@@ -146,8 +184,6 @@ class WifiSendPCApp:
         self.root.geometry("680x580")
         self.root.minsize(600, 520)
 
-        ensure_firewall_and_network_rules()
-
         self.ico_file = resource_path("app_icon.ico")
         self.png_file = resource_path("app_icon.png")
         self._icon_img = None
@@ -167,9 +203,18 @@ class WifiSendPCApp:
         default_recv = os.path.join(os.path.expanduser("~"), "Downloads", "WifiSend Received")
         self.config = self.load_json(self.config_path, {
             "receive_folder": default_recv,
-            "night_mode": False
+            "night_mode": False,
+            "allow_private": True,
+            "allow_public": True
         })
         os.makedirs(self.config["receive_folder"], exist_ok=True)
+
+        # Apply saved Private/Public network selection silently on startup
+        threading.Thread(
+            target=apply_windows_network_profiles,
+            args=(self.config.get("allow_private", True), self.config.get("allow_public", True), False),
+            daemon=True
+        ).start()
 
         self.mode = "NONE"
         self.is_paired = False
@@ -207,7 +252,11 @@ class WifiSendPCApp:
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    loaded = json.load(f)
+                    if isinstance(default, dict) and isinstance(loaded, dict):
+                        default.update(loaded)
+                        return default
+                    return loaded
             except Exception:
                 pass
         return default
@@ -474,7 +523,6 @@ class WifiSendPCApp:
         udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         udp.bind(("0.0.0.0", UDP_PORT))
-        # Join multicast group on all local interfaces (bypasses Public Wi-Fi broadcast blocks)
         for ip in get_all_local_ipv4s():
             try:
                 mreq = socket.inet_aton(MCAST_GRP) + socket.inet_aton(ip)
@@ -491,7 +539,6 @@ class WifiSendPCApp:
                 udp.sendto(payload, (target, UDP_PORT))
             except Exception:
                 pass
-        # Explicitly route multicast through each interface (RJ45 + USB Wi-Fi Dongle)
         for lip in local_ips:
             try:
                 udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(lip))
@@ -532,7 +579,6 @@ class WifiSendPCApp:
                             self.root.after(0, self.update_controls_ui)
                             self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success", parent=self.root))
                     elif msg == f"PULL_TRANSFER:{code}":
-                        # Reverse TCP fallback: PC connects outbound to Mobile when Public Firewall blocks inbound TCP
                         self.peer_ip = addr[0]
                         threading.Thread(target=self._reverse_pull_from_sender, args=(addr[0],), daemon=True).start()
                 except OSError:
@@ -542,7 +588,6 @@ class WifiSendPCApp:
                 self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed to start receiver port", parent=self.root))
 
     def _reverse_pull_from_sender(self, sender_ip: str):
-        """Connects outbound from PC to Phone's TCP port so Windows Public Firewall never blocks transfer."""
         if self.is_transferring:
             return
         try:
@@ -978,13 +1023,13 @@ class WifiSendPCApp:
         win = tk.Toplevel(self.root)
         self.apply_window_icon(win)
         win.title("Settings - WifiSend")
-        win.geometry("480x320")
+        win.geometry("500x410")
         night = self.config.get("night_mode", False)
         bg = "#121212" if night else "#FFFFFF"
         fg = "#FFFFFF" if night else "#000000"
         win.configure(bg=bg, padx=20, pady=15)
 
-        tk.Label(win, text="Settings", font=("Segoe UI", 16, "bold"), bg=bg, fg=self.sky_blue).pack(anchor="w", pady=(0, 12))
+        tk.Label(win, text="Settings", font=("Segoe UI", 16, "bold"), bg=bg, fg=self.sky_blue).pack(anchor="w", pady=(0, 10))
 
         night_var = tk.BooleanVar(value=night)
 
@@ -999,10 +1044,53 @@ class WifiSendPCApp:
             win, text="Night Mode", variable=night_var,
             font=("Segoe UI", 11), bg=bg, fg=fg, selectcolor=bg,
             activebackground=bg, activeforeground=fg, command=on_night_toggle
-        ).pack(anchor="w", pady=6)
+        ).pack(anchor="w", pady=4)
 
-        tk.Label(win, text="Receive Folder Location:", font=("Segoe UI", 10, "bold"), bg=bg, fg=fg).pack(anchor="w", pady=(12, 4))
-        lbl_folder = tk.Label(win, text=self.config["receive_folder"], font=("Segoe UI", 9), bg=bg, fg=self.sky_blue, wraplength=420, justify="left")
+        # Network Profile Selection (Single or Both)
+        tk.Label(
+            win, text="Allowed Network Profiles (Select One or Both):",
+            font=("Segoe UI", 10, "bold"), bg=bg, fg=fg
+        ).pack(anchor="w", pady=(12, 4))
+
+        priv_var = tk.BooleanVar(value=self.config.get("allow_private", True))
+        pub_var = tk.BooleanVar(value=self.config.get("allow_public", True))
+
+        net_chk_row = tk.Frame(win, bg=bg)
+        net_chk_row.pack(anchor="w", pady=2)
+
+        tk.Checkbutton(
+            net_chk_row, text="Private Network", variable=priv_var,
+            font=("Segoe UI", 10), bg=bg, fg=fg, selectcolor=bg,
+            activebackground=bg, activeforeground=fg
+        ).pack(side="left", padx=(0, 16))
+
+        tk.Checkbutton(
+            net_chk_row, text="Public Network", variable=pub_var,
+            font=("Segoe UI", 10), bg=bg, fg=fg, selectcolor=bg,
+            activebackground=bg, activeforeground=fg
+        ).pack(side="left")
+
+        def save_and_apply_profiles():
+            allow_priv = priv_var.get()
+            allow_pub = pub_var.get()
+            if not allow_priv and not allow_pub:
+                messagebox.showwarning("WifiSend", "Please select at least Private or Public network.", parent=win)
+                return
+            self.config["allow_private"] = allow_priv
+            self.config["allow_public"] = allow_pub
+            self.save_json(self.config_path, self.config)
+            apply_windows_network_profiles(allow_priv, allow_pub, interactive=True)
+            messagebox.showinfo("WifiSend", "Network profile & firewall rules updated!", parent=win)
+
+        tk.Button(
+            win, text="Apply Network Profile", font=("Segoe UI", 9, "bold"),
+            bg=self.sky_blue, fg="white", relief="flat", padx=12, pady=5,
+            cursor="hand2", command=save_and_apply_profiles
+        ).pack(anchor="w", pady=(6, 10))
+
+        # Receive Folder Location
+        tk.Label(win, text="Receive Folder Location:", font=("Segoe UI", 10, "bold"), bg=bg, fg=fg).pack(anchor="w", pady=(8, 4))
+        lbl_folder = tk.Label(win, text=self.config["receive_folder"], font=("Segoe UI", 9), bg=bg, fg=self.sky_blue, wraplength=440, justify="left")
         lbl_folder.pack(anchor="w")
 
         btn_row = tk.Frame(win, bg=bg)
