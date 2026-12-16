@@ -669,8 +669,22 @@ class WifiSendPCApp:
                 file_size = stream.read_long()
                 safe_name = sanitize_filename(raw_file_name)
 
+                out_path = os.path.join(recv_dir, safe_name)
+                counter = 1
+                while os.path.exists(out_path):
+                    out_path = os.path.join(recv_dir, f"({counter})_{safe_name}")
+                    counter += 1
+
                 item_id = f"{time.time_ns()}_{random.randint(100, 999)}"
-                item = {"id": item_id, "name": raw_file_name, "size": file_size, "progress": 0, "status": "Transferring"}
+                item = {
+                    "id": item_id,
+                    "path": out_path,
+                    "name": raw_file_name,
+                    "size": file_size,
+                    "progress": 0,
+                    "status": "Transferring",
+                    "is_received": True
+                }
                 self.active_items.append(item)
 
                 ui_ready = threading.Event()
@@ -679,12 +693,6 @@ class WifiSendPCApp:
                     ui_ready.set()
                 self.root.after(0, create_card)
                 ui_ready.wait(timeout=1.0)
-
-                out_path = os.path.join(recv_dir, safe_name)
-                counter = 1
-                while os.path.exists(out_path):
-                    out_path = os.path.join(recv_dir, f"({counter})_{safe_name}")
-                    counter += 1
 
                 total_read = 0
                 last_pct = -1
@@ -722,6 +730,22 @@ class WifiSendPCApp:
                 client.close()
             except Exception:
                 pass
+
+    def open_file_location(self, file_path: str):
+        """Opens Windows File Explorer directly at the received file's location."""
+        if not file_path:
+            return
+        abs_path = os.path.abspath(file_path)
+        if sys.platform == "win32":
+            if os.path.exists(abs_path):
+                subprocess.Popen(["explorer", "/select,", abs_path])
+            else:
+                folder = os.path.dirname(abs_path)
+                os.makedirs(folder, exist_ok=True)
+                os.startfile(folder)
+        else:
+            folder = os.path.dirname(abs_path)
+            subprocess.Popen(["xdg-open", folder])
 
     def connect_to_receiver(self):
         code = self.entry_code.get().strip()
@@ -797,7 +821,8 @@ class WifiSendPCApp:
                 "name": os.path.basename(p),
                 "size": os.path.getsize(p),
                 "progress": 0,
-                "status": "Pending"
+                "status": "Pending",
+                "is_received": False
             })
         self.rebuild_file_list()
 
@@ -936,8 +961,19 @@ class WifiSendPCApp:
             card = tk.Frame(self.scrollable_list, bg=card_bg, padx=10, pady=8, highlightbackground="#81D4FA", highlightthickness=1)
             card.pack(fill="x", pady=4)
 
-            lbl_st = tk.Label(card, text=self._format_status_text(item), font=("Segoe UI", 9, "bold"), bg=card_bg, fg=self.sky_blue, anchor="w")
-            lbl_st.pack(fill="x")
+            top_row = tk.Frame(card, bg=card_bg)
+            top_row.pack(fill="x")
+
+            lbl_st = tk.Label(top_row, text=self._format_status_text(item), font=("Segoe UI", 9, "bold"), bg=card_bg, fg=self.sky_blue, anchor="w")
+            lbl_st.pack(side="left")
+
+            btn_open = tk.Button(
+                top_row, text="Open", font=("Segoe UI", 8, "bold"),
+                bg=self.sky_blue, fg="white", relief="flat", padx=10, pady=2,
+                cursor="hand2", command=lambda p=item.get("path", ""): self.open_file_location(p)
+            )
+            if item.get("is_received") and item["status"] == "Success":
+                btn_open.pack(side="right")
 
             lbl_nm = tk.Label(card, text=item["name"], font=("Segoe UI", 10, "bold"), bg=card_bg, fg=fg, anchor="w")
             lbl_nm.pack(fill="x", pady=(2, 4))
@@ -945,7 +981,7 @@ class WifiSendPCApp:
             pb = ttk.Progressbar(card, maximum=100, value=item["progress"])
             pb.pack(fill="x")
 
-            self.item_widgets[item["id"]] = {"lbl_status": lbl_st, "pb": pb}
+            self.item_widgets[item["id"]] = {"lbl_status": lbl_st, "pb": pb, "btn_open": btn_open}
 
     def update_single_item_ui(self, item):
         widgets = self.item_widgets.get(item["id"])
@@ -955,6 +991,8 @@ class WifiSendPCApp:
         try:
             widgets["lbl_status"].configure(text=self._format_status_text(item))
             widgets["pb"]["value"] = item["progress"]
+            if item.get("is_received") and item["status"] == "Success":
+                widgets["btn_open"].pack(side="right")
         except Exception:
             pass
 
@@ -1141,7 +1179,6 @@ class WifiSendPCApp:
             cursor="hand2", command=open_folder
         ).pack(side="left")
 
-        # App Version Display at the bottom of Settings
         tk.Label(
             win, text=f"App Version: {APP_VERSION}",
             font=("Segoe UI", 9, "bold"), bg=bg, fg="#888888"
