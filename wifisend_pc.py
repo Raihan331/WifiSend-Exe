@@ -3,6 +3,7 @@ import re
 import sys
 import json
 import time
+import base64
 import socket
 import struct
 import random
@@ -12,6 +13,7 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+APP_VERSION = "1.0"
 UDP_PORT = 45678
 TCP_PORT = 45679
 MCAST_GRP = "239.255.255.250"
@@ -27,7 +29,7 @@ def resource_path(relative_path):
 
 
 def apply_windows_network_profiles(allow_private: bool, allow_public: bool, interactive: bool = False):
-    """Applies Windows Firewall profile rules (Private, Public, or both) for WifiSend.exe."""
+    """Applies Windows NetworkCategory (Private/Public) and Firewall rules with UAC elevation if needed."""
     if sys.platform != "win32":
         return
 
@@ -40,14 +42,12 @@ def apply_windows_network_profiles(allow_private: bool, allow_public: bool, inte
         profiles.append("public")
 
     if not profiles:
-        # Remove rules if both are unchecked
         ps_cmd = (
-            'Remove-NetFirewallRule -DisplayName "WifiSend_In" -ErrorAction SilentlyContinue; '
-            'Remove-NetFirewallRule -DisplayName "WifiSend_Out" -ErrorAction SilentlyContinue;'
+            'netsh advfirewall firewall delete rule name="WifiSend_In" >$null 2>&1; '
+            'netsh advfirewall firewall delete rule name="WifiSend_Out" >$null 2>&1;'
         )
     else:
         profile_str = ",".join(profiles)
-        # Also set active connection profile if only one specific mode is chosen
         set_net_cat = ""
         if allow_private and not allow_public:
             set_net_cat = 'Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue; '
@@ -63,17 +63,15 @@ def apply_windows_network_profiles(allow_private: bool, allow_public: bool, inte
         )
 
     try:
-        # Try running directly first
+        encoded = base64.b64encode(ps_cmd.encode("utf-16le")).decode("ascii")
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
             capture_output=True, text=True
         )
-        # If access denied and user explicitly clicked Apply in Settings, request UAC elevation
         if res.returncode != 0 and interactive:
-            escaped_ps = ps_cmd.replace('"', '\\"')
             elevate_cmd = (
                 f'Start-Process powershell -Verb RunAs -WindowStyle Hidden '
-                f'-ArgumentList "-NoProfile -WindowStyle Hidden -Command {escaped_ps}"'
+                f'-ArgumentList "-NoProfile -WindowStyle Hidden -EncodedCommand {encoded}"'
             )
             subprocess.Popen(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", elevate_cmd],
@@ -209,7 +207,6 @@ class WifiSendPCApp:
         })
         os.makedirs(self.config["receive_folder"], exist_ok=True)
 
-        # Apply saved Private/Public network selection silently on startup
         threading.Thread(
             target=apply_windows_network_profiles,
             args=(self.config.get("allow_private", True), self.config.get("allow_public", True), False),
@@ -222,7 +219,7 @@ class WifiSendPCApp:
         self.cancel_flag = False
         self.peer_ip = None
         self.current_code = ""
-        self.udp_sock = None
+        self.udp_socks = []
         self.tcp_server = None
         self.stop_threads = False
         self.active_items = []
@@ -439,12 +436,12 @@ class WifiSendPCApp:
         self.is_paired = False
         self.is_transferring = False
         self.peer_ip = None
-        if self.udp_sock:
+        for s in self.udp_socks:
             try:
-                self.udp_sock.close()
+                s.close()
             except Exception:
                 pass
-            self.udp_sock = None
+        self.udp_socks.clear()
         if self.tcp_server:
             try:
                 self.tcp_server.close()
@@ -518,45 +515,72 @@ class WifiSendPCApp:
         self.lbl_code.configure(text=code)
         threading.Thread(target=self._receiver_worker, args=(code,), daemon=True).start()
 
-    def _create_multicast_udp_socket(self) -> socket.socket:
-        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-        udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        udp.bind(("0.0.0.0", UDP_PORT))
-        for ip in get_all_local_ipv4s():
+    def _create_per_interface_udp_sockets(self, fixed_port: bool):
+        socks = []
+        bind_ips = ["0.0.0.0"] + get_all_local_ipv4s()
+        for bip in dict.fromkeys(bind_ips):
             try:
-                mreq = socket.inet_aton(MCAST_GRP) + socket.inet_aton(ip)
-                udp.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                udp.bind((bip, UDP_PORT if fixed_port else 0))
+                if bip != "0.0.0.0":
+                    try:
+                        mreq = socket.inet_aton(MCAST_GRP) + socket.inet_aton(bip)
+                        udp.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                    except Exception:
+                        pass
+                socks.append((bip, udp))
             except Exception:
                 pass
-        return udp
+        return socks
 
-    def _send_on_all_interfaces(self, udp: socket.socket, payload: bytes):
+    def _send_on_all_sockets(self, socks, payload: bytes):
         targets = get_all_broadcast_targets()
-        local_ips = get_all_local_ipv4s()
-        for target in targets:
-            try:
-                udp.sendto(payload, (target, UDP_PORT))
-            except Exception:
-                pass
-        for lip in local_ips:
-            try:
-                udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(lip))
-                udp.sendto(payload, (MCAST_GRP, UDP_PORT))
-            except Exception:
-                pass
+        for bip, udp in socks:
+            for target in targets:
+                try:
+                    udp.sendto(payload, (target, UDP_PORT))
+                except Exception:
+                    pass
+            if bip != "0.0.0.0":
+                try:
+                    udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(bip))
+                    udp.sendto(payload, (MCAST_GRP, UDP_PORT))
+                except Exception:
+                    pass
 
-    def _receiver_beacon_loop(self, udp: socket.socket, code: str):
+    def _receiver_beacon_loop(self, code: str):
         beacon_msg = f"BEACON:{code}".encode("utf-8")
         while not self.stop_threads and not self.is_paired:
-            self._send_on_all_interfaces(udp, beacon_msg)
-            time.sleep(0.9)
+            self._send_on_all_sockets(self.udp_socks, beacon_msg)
+            time.sleep(0.85)
+
+    def _udp_listen_worker(self, udp: socket.socket, code: str):
+        while not self.stop_threads:
+            try:
+                data, addr = udp.recvfrom(1024)
+                msg = data.decode("utf-8", errors="ignore").strip()
+                if msg == f"PAIR:{code}":
+                    self.peer_ip = addr[0]
+                    udp.sendto(b"PAIRED_OK", addr)
+                    if not self.is_paired:
+                        self.is_paired = True
+                        self.root.after(0, self.update_controls_ui)
+                        self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success", parent=self.root))
+                elif msg == f"PULL_TRANSFER:{code}":
+                    self.peer_ip = addr[0]
+                    threading.Thread(target=self._reverse_pull_from_sender, args=(addr[0],), daemon=True).start()
+            except OSError:
+                break
 
     def _receiver_worker(self, code: str):
         try:
             time.sleep(0.15)
-            udp = self._create_multicast_udp_socket()
-            self.udp_sock = udp
+            bound = self._create_per_interface_udp_sockets(fixed_port=True)
+            if not bound:
+                raise RuntimeError("No UDP socket bound")
+            self.udp_socks = [s for _, s in bound]
 
             tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -565,24 +589,9 @@ class WifiSendPCApp:
             self.tcp_server = tcp
 
             threading.Thread(target=self._tcp_accept_loop, args=(tcp,), daemon=True).start()
-            threading.Thread(target=self._receiver_beacon_loop, args=(udp, code), daemon=True).start()
-
-            while not self.stop_threads:
-                try:
-                    data, addr = udp.recvfrom(1024)
-                    msg = data.decode("utf-8", errors="ignore").strip()
-                    if msg == f"PAIR:{code}":
-                        self.peer_ip = addr[0]
-                        udp.sendto(b"PAIRED_OK", addr)
-                        if not self.is_paired:
-                            self.is_paired = True
-                            self.root.after(0, self.update_controls_ui)
-                            self.root.after(0, lambda: messagebox.showinfo("WifiSend", "Success", parent=self.root))
-                    elif msg == f"PULL_TRANSFER:{code}":
-                        self.peer_ip = addr[0]
-                        threading.Thread(target=self._reverse_pull_from_sender, args=(addr[0],), daemon=True).start()
-                except OSError:
-                    break
+            for _, udp in bound:
+                threading.Thread(target=self._udp_listen_worker, args=(udp, code), daemon=True).start()
+            threading.Thread(target=self._receiver_beacon_loop, args=(code,), daemon=True).start()
         except Exception:
             if not self.stop_threads:
                 self.root.after(0, lambda: messagebox.showerror("WifiSend", "Failed to start receiver port", parent=self.root))
@@ -724,38 +733,50 @@ class WifiSendPCApp:
         threading.Thread(target=self._connect_worker, args=(code,), daemon=True).start()
 
     def _connect_worker(self, code: str):
-        try:
-            sock = self._create_multicast_udp_socket()
-        except Exception:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            sock.bind(("0.0.0.0", 0))
+        bound = self._create_per_interface_udp_sockets(fixed_port=True)
+        if not bound:
+            bound = self._create_per_interface_udp_sockets(fixed_port=False)
+        self.udp_socks = [s for _, s in bound]
 
-        sock.settimeout(0.7)
         msg = f"PAIR:{code}".encode("utf-8")
+        found_holder = [None]
+        found_event = threading.Event()
+
+        def listen_reply(udp: socket.socket):
+            udp.settimeout(0.5)
+            while not found_event.is_set() and not self.stop_threads:
+                try:
+                    data, addr = udp.recvfrom(1024)
+                    resp = data.decode("utf-8", errors="ignore").strip()
+                    if resp == "PAIRED_OK" or resp == f"BEACON:{code}":
+                        found_holder[0] = addr[0]
+                        try:
+                            udp.sendto(msg, (addr[0], UDP_PORT))
+                        except Exception:
+                            pass
+                        found_event.set()
+                        break
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+
+        for _, udp in bound:
+            threading.Thread(target=listen_reply, args=(udp,), daemon=True).start()
 
         deadline = time.time() + 5.0
-        paired_ip = None
+        while time.time() < deadline and not found_event.is_set() and not self.stop_threads:
+            self._send_on_all_sockets(bound, msg)
+            found_event.wait(0.6)
 
-        while time.time() < deadline and not self.stop_threads:
-            self._send_on_all_interfaces(sock, msg)
+        for _, udp in bound:
             try:
-                data, addr = sock.recvfrom(1024)
-                resp = data.decode("utf-8", errors="ignore").strip()
-                if resp == "PAIRED_OK" or resp == f"BEACON:{code}":
-                    paired_ip = addr[0]
-                    try:
-                        sock.sendto(msg, (paired_ip, UDP_PORT))
-                    except Exception:
-                        pass
-                    break
-            except socket.timeout:
-                continue
+                udp.close()
             except Exception:
-                break
+                pass
+        self.udp_socks.clear()
 
-        sock.close()
+        paired_ip = found_holder[0]
         if paired_ip:
             self.peer_ip = paired_ip
             self.is_paired = True
@@ -1023,7 +1044,7 @@ class WifiSendPCApp:
         win = tk.Toplevel(self.root)
         self.apply_window_icon(win)
         win.title("Settings - WifiSend")
-        win.geometry("500x410")
+        win.geometry("500x440")
         night = self.config.get("night_mode", False)
         bg = "#121212" if night else "#FFFFFF"
         fg = "#FFFFFF" if night else "#000000"
@@ -1046,7 +1067,6 @@ class WifiSendPCApp:
             activebackground=bg, activeforeground=fg, command=on_night_toggle
         ).pack(anchor="w", pady=4)
 
-        # Network Profile Selection (Single or Both)
         tk.Label(
             win, text="Allowed Network Profiles (Select One or Both):",
             font=("Segoe UI", 10, "bold"), bg=bg, fg=fg
@@ -1088,7 +1108,6 @@ class WifiSendPCApp:
             cursor="hand2", command=save_and_apply_profiles
         ).pack(anchor="w", pady=(6, 10))
 
-        # Receive Folder Location
         tk.Label(win, text="Receive Folder Location:", font=("Segoe UI", 10, "bold"), bg=bg, fg=fg).pack(anchor="w", pady=(8, 4))
         lbl_folder = tk.Label(win, text=self.config["receive_folder"], font=("Segoe UI", 9), bg=bg, fg=self.sky_blue, wraplength=440, justify="left")
         lbl_folder.pack(anchor="w")
@@ -1121,6 +1140,12 @@ class WifiSendPCApp:
             bg=self.sky_blue, fg="white", relief="flat", padx=12, pady=6,
             cursor="hand2", command=open_folder
         ).pack(side="left")
+
+        # App Version Display at the bottom of Settings
+        tk.Label(
+            win, text=f"App Version: {APP_VERSION}",
+            font=("Segoe UI", 9, "bold"), bg=bg, fg="#888888"
+        ).pack(side="bottom", pady=(10, 0))
 
     def on_close(self):
         self.reset_for_mode_switch()
