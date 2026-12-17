@@ -263,7 +263,6 @@ class WifiSendPCApp:
         if not valid_files:
             return
 
-        # Automatically switch to Send mode UI without dropping pairing if already paired
         if self.mode != "SEND":
             self.mode = "SEND"
             self.refresh_panels()
@@ -429,7 +428,6 @@ class WifiSendPCApp:
         )
         self.btn_start_transfer.pack(side="left", padx=6)
 
-        # Drag & Drop hint label
         self.lbl_dnd_hint = tk.Label(
             self.main_frame,
             text="Drag & Drop files here to send",
@@ -907,10 +905,39 @@ class WifiSendPCApp:
         threading.Thread(target=self._send_batch_worker, args=(pending,), daemon=True).start()
 
     def _send_batch_worker(self, items):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(60)
+        sock = None
+        last_err = ""
+        for attempt in range(3):
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(10)
+                sock.connect((self.peer_ip, TCP_PORT))
+                sock.settimeout(60)
+                break
+            except Exception as e:
+                last_err = str(e)
+                try:
+                    if sock:
+                        sock.close()
+                except Exception:
+                    pass
+                sock = None
+                time.sleep(0.5)
+
+        if sock is None:
+            self.is_transferring = False
+            self.root.after(0, self.update_controls_ui)
+            self.root.after(
+                0,
+                lambda: messagebox.showerror(
+                    "WifiSend",
+                    f"Cannot connect to {self.peer_ip}:{TCP_PORT}\n\nError: {last_err}",
+                    parent=self.root
+                )
+            )
+            return
+
         try:
-            sock.connect((self.peer_ip, TCP_PORT))
             stream = DataStream(sock)
 
             total_size = sum(x["size"] for x in items)
@@ -975,14 +1002,15 @@ class WifiSendPCApp:
                     else:
                         item["status"] = "Failed"
                         self.add_history("Sent - Failed", item["name"])
-                except Exception:
+                except Exception as e:
                     item["status"] = "Failed"
                     self.add_history("Sent - Failed", item["name"])
                     self.root.after(0, lambda i=item: self.update_single_item_ui(i))
+                    self.root.after(0, lambda msg=str(e): messagebox.showerror("WifiSend", f"Send Error: {msg}", parent=self.root))
                     break
                 self.root.after(0, lambda i=item: self.update_single_item_ui(i))
-        except Exception:
-            self.root.after(0, lambda: messagebox.showerror("WifiSend", "Transfer Failed", parent=self.root))
+        except Exception as e:
+            self.root.after(0, lambda msg=str(e): messagebox.showerror("WifiSend", f"Transfer Failed: {msg}", parent=self.root))
         finally:
             self.is_transferring = False
             self.root.after(0, self.update_controls_ui)
