@@ -13,7 +13,13 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-APP_VERSION = "1.2"
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    HAS_DND = True
+except Exception:
+    HAS_DND = False
+
+APP_VERSION = "1.3"
 UDP_PORT = 45678
 TCP_PORT = 45679
 MCAST_GRP = "239.255.255.250"
@@ -230,8 +236,50 @@ class WifiSendPCApp:
         self.danger_red = "#D32F2F"
 
         self.build_ui()
+        self.setup_drag_and_drop()
         self.apply_theme()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def setup_drag_and_drop(self):
+        """Enables Drag & Drop of files anywhere onto the main WifiSend window."""
+        if not HAS_DND:
+            return
+        try:
+            for target in (self.root, self.main_frame, self.list_container, self.canvas):
+                target.drop_target_register(DND_FILES)
+                target.dnd_bind("<<Drop>>", self.on_files_dropped)
+        except Exception:
+            pass
+
+    def on_files_dropped(self, event):
+        if not event.data:
+            return
+        try:
+            raw_paths = self.root.tk.splitlist(event.data)
+        except Exception:
+            raw_paths = [event.data]
+
+        valid_files = [p for p in raw_paths if os.path.isfile(p)]
+        if not valid_files:
+            return
+
+        # Automatically switch to Send mode UI without dropping pairing if already paired
+        if self.mode != "SEND":
+            self.mode = "SEND"
+            self.refresh_panels()
+
+        self.active_items = [x for x in self.active_items if x["status"] in ("Pending", "Transferring")]
+        for p in valid_files:
+            self.active_items.append({
+                "id": f"{time.time_ns()}_{random.randint(100, 999)}",
+                "path": p,
+                "name": os.path.basename(p),
+                "size": os.path.getsize(p),
+                "progress": 0,
+                "status": "Pending",
+                "is_received": False
+            })
+        self.rebuild_file_list()
 
     def apply_window_icon(self, win):
         if os.path.exists(self.ico_file):
@@ -381,8 +429,17 @@ class WifiSendPCApp:
         )
         self.btn_start_transfer.pack(side="left", padx=6)
 
+        # Drag & Drop hint label
+        self.lbl_dnd_hint = tk.Label(
+            self.main_frame,
+            text="Drag & Drop files here to send",
+            font=("Segoe UI", 9),
+            fg="#888888"
+        )
+        self.lbl_dnd_hint.pack(pady=(4, 0))
+
         self.list_container = tk.Frame(self.main_frame)
-        self.list_container.pack(fill="both", expand=True, pady=(12, 8))
+        self.list_container.pack(fill="both", expand=True, pady=(6, 8))
 
         self.canvas = tk.Canvas(self.list_container, highlightthickness=0)
         self.scrollbar = ttk.Scrollbar(self.list_container, orient="vertical", command=self.canvas.yview)
@@ -423,6 +480,7 @@ class WifiSendPCApp:
         self.btn_help.configure(bg=bg, activebackground=bg)
         self.lbl_code_hint.configure(bg=bg, fg=fg)
         self.lbl_code.configure(bg=bg)
+        self.lbl_dnd_hint.configure(bg=bg)
         self.lbl_footer.configure(bg=bg)
         self.entry_code.configure(bg=entry_bg, fg=fg, insertbackground=fg)
         self.rebuild_file_list()
@@ -477,12 +535,12 @@ class WifiSendPCApp:
             return
 
         if not self.is_network_ready():
-            self.net_err_frame.pack(fill="x", before=self.list_container)
+            self.net_err_frame.pack(fill="x", before=self.lbl_dnd_hint)
         else:
             if self.mode == "RECEIVE":
-                self.receive_frame.pack(fill="x", before=self.list_container)
+                self.receive_frame.pack(fill="x", before=self.lbl_dnd_hint)
             elif self.mode == "SEND":
-                self.send_frame.pack(fill="x", before=self.list_container)
+                self.send_frame.pack(fill="x", before=self.lbl_dnd_hint)
         self.update_controls_ui()
 
     def update_controls_ui(self):
@@ -732,7 +790,6 @@ class WifiSendPCApp:
                 pass
 
     def open_file_location(self, file_path: str):
-        """Opens Windows File Explorer directly at the received file's location."""
         if not file_path:
             return
         abs_path = os.path.abspath(file_path)
@@ -1190,6 +1247,9 @@ class WifiSendPCApp:
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
+    if HAS_DND:
+        root = TkinterDnD.Tk()
+    else:
+        root = tk.Tk()
     app = WifiSendPCApp(root)
     root.mainloop()
