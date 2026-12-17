@@ -13,7 +13,7 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-APP_VERSION = "1.0"
+APP_VERSION = "1.2"
 UDP_PORT = 45678
 TCP_PORT = 45679
 MCAST_GRP = "239.255.255.250"
